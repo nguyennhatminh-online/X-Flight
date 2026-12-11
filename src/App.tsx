@@ -7,9 +7,11 @@ import {
   FlightCanvasHandle,
   GamePhase,
   HudTelemetrySnapshot,
+  TimeScale,
 } from './components/FlightCanvas';
 import { ActiveDrawer, FlightHud } from './components/FlightHud';
 import { SatelliteMapDrawer } from './components/SatelliteMapDrawer';
+import { SettingsDrawer } from './components/SettingsDrawer';
 import { StatusModals } from './components/StatusModals';
 import { TacticalDrawers } from './components/TacticalDrawers';
 import { TitleDispatchScreen } from './components/TitleDispatchScreen';
@@ -24,9 +26,12 @@ import {
 } from './sim/flightPhysics';
 import { MultiplayerClient } from './sim/multiplayerClient';
 import { buildFlightPlan, FlightPlan } from './sim/navigation';
+import { GraphicsQuality } from './sim/satelliteWorld';
+import { computeSolarEnvironment } from './sim/solarTime';
 import { TrafficContact } from './sim/tcas';
 
 const CAMERA_ORDER: CameraMode[] = ['cockpit', 'chase', 'wing', 'tower'];
+const TIME_SCALE_ORDER: TimeScale[] = [1, 2, 5, 10, 20];
 
 export default function App() {
   const autostart =
@@ -42,6 +47,9 @@ export default function App() {
   const [muted, setMuted] = useState(false);
   const [hudCollapsed, setHudCollapsed] = useState(false);
   const [mouseControlEnabled, setMouseControlEnabled] = useState(false);
+  const [timeScale, setTimeScale] = useState<TimeScale>(1);
+  const [graphicsQuality, setGraphicsQuality] = useState<GraphicsQuality>('high');
+  const [timeOffsetHours, setTimeOffsetHours] = useState<number>(0);
   const [touchJoystickEnabled, setTouchJoystickEnabled] = useState(() => {
     if (typeof window === 'undefined') return false;
     return (
@@ -88,12 +96,31 @@ export default function App() {
         brakes: false,
         parkingBrake: false,
         autopilot: false,
+        autothrottle: false,
+        ilsEnabled: false,
         apTargetHeadingDeg: runway.headingDeg,
         apTargetAltFt: 8000,
-        apTargetSpeedKt: 250,
+        apTargetSpeedKt: aircraft.cruiseSpeedKt,
       },
       tcas: { highestLevel: 'CLEAR', advisoryText: 'TCAS CLEAR', targets: [], closestTarget: null },
       gpws: { code: 'NONE', text: '', speech: '', severity: 'NONE' },
+      ils: {
+        active: false,
+        airportIcao: airport.icao,
+        runwayId: runway.id,
+        ilsFreq: runway.ilsFreq,
+        courseDeg: runway.headingDeg,
+        dmeNm: 0,
+        locDots: 0,
+        gsDots: 0,
+        crossTrackM: 0,
+        targetGsAltFt: airport.elevationFt,
+        locCaptured: false,
+        gsCaptured: false,
+        markerBeacon: null,
+      },
+      lnav: null,
+      solar: computeSolarEnvironment(Date.now(), airport.lat, airport.lon, 0),
       trail: [{ lat: initState.lat, lon: initState.lon, altFt: initState.altFt }],
       mouseDeflection: { x: 0, y: 0 },
       hoveredControlLabel: null,
@@ -207,6 +234,13 @@ export default function App() {
     });
   }, []);
 
+  const handleCycleTimeScale = useCallback(() => {
+    setTimeScale((prev) => {
+      const idx = TIME_SCALE_ORDER.indexOf(prev);
+      return TIME_SCALE_ORDER[(idx + 1) % TIME_SCALE_ORDER.length];
+    });
+  }, []);
+
   const handlePauseToggle = useCallback(() => {
     setPhase((prev) => (prev === 'playing' ? 'paused' : prev === 'paused' ? 'playing' : prev));
   }, []);
@@ -275,7 +309,7 @@ export default function App() {
         headingDeg: Math.round(state.headingDeg),
         pitchDeg: Math.round(state.pitchDeg),
         rollDeg: Math.round(state.rollDeg),
-        speedKt: Math.round(state.iasKt),
+        speedKt: Math.round(state.tasKt),
         vsFpm: Math.round(state.vsFpm),
         gearDown: controls.gearDown,
         crashed: state.crashed,
@@ -311,11 +345,15 @@ export default function App() {
         flightPlan={flightPlan}
         lnavEnabled={lnavEnabled}
         mouseControlEnabled={mouseControlEnabled}
+        timeScale={timeScale}
+        graphicsQuality={graphicsQuality}
+        timeOffsetHours={timeOffsetHours}
         trafficContacts={trafficContacts}
         onTelemetry={setTelemetry}
         onCrashed={handleCrashed}
         onCameraModeCycle={handleCycleCamera}
         onToggleMouseControl={() => setMouseControlEnabled((v) => !v)}
+        onCycleTimeScale={handleCycleTimeScale}
         onPauseToggle={handlePauseToggle}
         onMuteToggle={handleMuteToggle}
         onHudCollapseToggle={() => setHudCollapsed((c) => !c)}
@@ -357,6 +395,9 @@ export default function App() {
             hudCollapsed={hudCollapsed}
             mouseControlEnabled={mouseControlEnabled}
             touchJoystickEnabled={touchJoystickEnabled}
+            lnavEnabled={lnavEnabled}
+            timeScale={timeScale}
+            graphicsQuality={graphicsQuality}
             activeDrawer={activeDrawer}
             telemetry={telemetry}
             onToggleDrawer={setActiveDrawer}
@@ -366,17 +407,24 @@ export default function App() {
             onToggleHudCollapse={() => setHudCollapsed((c) => !c)}
             onToggleMouseControl={() => setMouseControlEnabled((v) => !v)}
             onToggleTouchJoystick={() => setTouchJoystickEnabled((v) => !v)}
+            onToggleLnav={() => setLnavEnabled((v) => !v)}
+            onCycleTimeScale={handleCycleTimeScale}
             onControlPatch={(patch) => canvasRef.current?.setControlPatch(patch)}
           />
 
           {touchJoystickEnabled && phase === 'playing' && !telemetry.state.crashed && (
             <TouchJoystick
-              throttle={telemetry.controls.throttle}
+              throttle={
+                telemetry.controls.autothrottle
+                  ? telemetry.state.effectiveThrottle
+                  : telemetry.controls.throttle
+              }
               hudCollapsed={hudCollapsed}
               onTouchInput={(input) => canvasRef.current?.setTouchInput(input)}
               onThrottleChange={(thr) =>
                 canvasRef.current?.setControlPatch({
                   throttle: thr,
+                  autothrottle: false,
                   ...(thr > 0.25 ? { parkingBrake: false } : {}),
                 })
               }
@@ -391,6 +439,19 @@ export default function App() {
             flightPlan={flightPlan}
             trafficContacts={trafficContacts}
             onClearTrail={() => canvasRef.current?.clearTrail()}
+          />
+
+          <SettingsDrawer
+            open={activeDrawer === 'settings'}
+            onClose={() => setActiveDrawer(null)}
+            aircraft={aircraft}
+            graphicsQuality={graphicsQuality}
+            onChangeGraphicsQuality={setGraphicsQuality}
+            solar={telemetry.solar}
+            timeOffsetHours={timeOffsetHours}
+            onChangeTimeOffsetHours={setTimeOffsetHours}
+            controls={telemetry.controls}
+            onControlPatch={(patch) => canvasRef.current?.setControlPatch(patch)}
           />
 
           <TacticalDrawers

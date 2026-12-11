@@ -273,6 +273,49 @@ export class FlightAudioEngine {
     }
   }
 
+  private lastMarkerMs = 0;
+
+  /**
+   * Play authentic ILS Marker Beacon audio:
+   * - OM (Outer Marker): 400 Hz continuous dashes (2/sec)
+   * - MM (Middle Marker): 1300 Hz alternating dot-dash
+   * - IM (Inner Marker): 3000 Hz rapid dots (6/sec)
+   */
+  public playMarkerBeacon(marker: 'OM' | 'MM' | 'IM'): void {
+    const nowMs = performance.now();
+    const interval = marker === 'OM' ? 520 : marker === 'MM' ? 480 : 280;
+    if (nowMs - this.lastMarkerMs < interval) return;
+    this.lastMarkerMs = nowMs;
+
+    if (!this.initialized || !this.ctx || !this.masterGain || this.muted) return;
+    const now = this.ctx.currentTime;
+    const freq = marker === 'OM' ? 400 : marker === 'MM' ? 1300 : 3000;
+
+    const beep = (startOffset: number, dur: number) => {
+      if (!this.ctx || !this.masterGain) return;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, now + startOffset);
+      gain.gain.setValueAtTime(0.18, now + startOffset);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + startOffset + dur);
+      osc.connect(gain);
+      gain.connect(this.masterGain);
+      osc.start(now + startOffset);
+      osc.stop(now + startOffset + dur + 0.01);
+    };
+
+    if (marker === 'OM') {
+      beep(0, 0.32); // Long 400 Hz dash
+    } else if (marker === 'MM') {
+      beep(0, 0.11); // Dot
+      beep(0.16, 0.25); // Dash
+    } else {
+      beep(0, 0.09); // Rapid dot 1
+      beep(0.13, 0.09); // Rapid dot 2
+    }
+  }
+
   public dispose(): void {
     try {
       this.engineOsc?.stop();

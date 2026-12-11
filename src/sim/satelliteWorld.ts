@@ -1,7 +1,10 @@
 import * as THREE from 'three';
-import { AirportSpec, RunwaySpec } from '../data/airports';
+import { AIRPORTS, AirportSpec, RunwaySpec } from '../data/airports';
 import { WeatherState } from './flightPhysics';
-import { latLonToLocalMeters, latLonToTile, tileToLatLonBounds } from './navigation';
+import { haversineNm, latLonToLocalMeters, latLonToTile, tileToLatLonBounds } from './navigation';
+import { SolarEnvironment } from './solarTime';
+
+export type GraphicsQuality = 'low' | 'medium' | 'high' | 'ultra';
 
 export interface SatelliteWorldRig {
   root: THREE.Group;
@@ -12,9 +15,12 @@ export interface SatelliteWorldRig {
     originLon: number,
     aglFt: number,
     weather: WeatherState,
+    solar: SolarEnvironment,
     dt: number,
+    priorityIcaos?: string[],
   ) => void;
   rebuildAirport: (airport: AirportSpec) => void;
+  setGraphicsQuality: (quality: GraphicsQuality) => void;
   dispose: () => void;
 }
 
@@ -24,7 +30,6 @@ function createProceduralSatelliteTile(seedX: number, seedY: number): THREE.Canv
   c.height = 256;
   const ctx = c.getContext('2d')!;
 
-  // Rich aerial landscape base (fields, urban grids, waterways)
   const hash = (n: number) => {
     const x = Math.sin(n * 127.1 + seedX * 311.7 + seedY * 74.7) * 43758.5453;
     return x - Math.floor(x);
@@ -33,7 +38,6 @@ function createProceduralSatelliteTile(seedX: number, seedY: number): THREE.Canv
   ctx.fillStyle = '#3f533b';
   ctx.fillRect(0, 0, 256, 256);
 
-  // Agricultural & terrain patches
   for (let i = 0; i < 28; i++) {
     const x = hash(i * 3 + 1) * 256;
     const y = hash(i * 3 + 2) * 256;
@@ -44,7 +48,6 @@ function createProceduralSatelliteTile(seedX: number, seedY: number): THREE.Canv
     ctx.fillRect(x, y, w, h);
   }
 
-  // Subtle road / highway network lines
   ctx.strokeStyle = 'rgba(180, 188, 178, 0.25)';
   ctx.lineWidth = 2;
   for (let i = 0; i < 5; i++) {
@@ -71,58 +74,71 @@ function createRunwayTexture(rwy: RunwaySpec, maxAnisotropy: number): THREE.Canv
   c.height = 2048;
   const ctx = c.getContext('2d')!;
 
-  // Dark weathered asphalt surface
-  ctx.fillStyle = '#252930';
+  // Paved asphalt shoulder border (outer edges) so the runway fully covers underlying imagery
+  ctx.fillStyle = '#30363f';
   ctx.fillRect(0, 0, 512, 2048);
 
-  // Subtle tire rubber skid marks near touchdown zones
-  ctx.fillStyle = 'rgba(12, 14, 18, 0.55)';
+  // Main dark weathered runway asphalt surface
+  ctx.fillStyle = '#22262e';
+  ctx.fillRect(28, 48, 456, 1952);
+
+  // Yellow blast-pad chevrons at both overrun ends
+  ctx.strokeStyle = '#eab308';
+  ctx.lineWidth = 6;
+  for (const baseY of [20, 2010]) {
+    ctx.beginPath();
+    ctx.moveTo(80, baseY);
+    ctx.lineTo(256, baseY + (baseY < 100 ? 22 : -22));
+    ctx.lineTo(432, baseY);
+    ctx.stroke();
+  }
+
+  // Tire rubber skid marks near touchdown zones
+  ctx.fillStyle = 'rgba(10, 12, 16, 0.58)';
   ctx.fillRect(156, 260, 200, 320);
   ctx.fillRect(156, 1468, 200, 320);
 
   // White edge lines
   ctx.fillStyle = '#e2e8f0';
-  ctx.fillRect(18, 20, 12, 2008);
-  ctx.fillRect(482, 20, 12, 2008);
+  ctx.fillRect(36, 56, 12, 1936);
+  ctx.fillRect(464, 56, 12, 1936);
 
   // Threshold piano keys (both ends)
   const drawThreshold = (yStart: number) => {
     for (let i = 0; i < 8; i++) {
-      const x = 56 + i * 52;
+      const x = 68 + i * 48;
       if (i === 3 || i === 4) continue;
-      ctx.fillRect(x, yStart, 28, 120);
+      ctx.fillRect(x, yStart, 26, 118);
     }
   };
-  drawThreshold(36);
-  drawThreshold(1892);
+  drawThreshold(68);
+  drawThreshold(1862);
 
-  // Painted 2026 Runway Designators (Bottom = active departure end, Top = reciprocal)
+  // Painted 2026 Runway Designators
   ctx.fillStyle = '#f8fafc';
-  ctx.font = 'bold 112px monospace';
+  ctx.font = 'bold 108px monospace';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
 
-  // Bottom end (aircraft faces -Z, which maps to canvas top; bottom of canvas is threshold behind plane)
   ctx.save();
-  ctx.translate(256, 1785);
+  ctx.translate(256, 1756);
   ctx.fillText(rwy.id, 0, 0);
   ctx.restore();
 
-  // Top end (reciprocal runway number rotated 180 deg)
   ctx.save();
-  ctx.translate(256, 263);
+  ctx.translate(256, 292);
   ctx.rotate(Math.PI);
   ctx.fillText(rwy.reciprocalId, 0, 0);
   ctx.restore();
 
   // Aiming point blocks
-  ctx.fillRect(108, 430, 54, 120);
-  ctx.fillRect(350, 430, 54, 120);
-  ctx.fillRect(108, 1498, 54, 120);
-  ctx.fillRect(350, 1498, 54, 120);
+  ctx.fillRect(114, 438, 52, 120);
+  ctx.fillRect(346, 438, 52, 120);
+  ctx.fillRect(114, 1490, 52, 120);
+  ctx.fillRect(346, 1490, 52, 120);
 
   // Centerline dashes
-  for (let y = 360; y < 1680; y += 92) {
+  for (let y = 370; y < 1670; y += 92) {
     ctx.fillRect(249, y, 14, 52);
   }
 
@@ -132,9 +148,21 @@ function createRunwayTexture(rwy: RunwaySpec, maxAnisotropy: number): THREE.Canv
   return tex;
 }
 
+interface MountedAirportEntry {
+  group: THREE.Group;
+  airport: AirportSpec;
+  disposables: {
+    geometries: THREE.BufferGeometry[];
+    materials: THREE.Material[];
+    textures: THREE.Texture[];
+  };
+}
+
 /**
- * Builds the 2D Free Satellite Tile Scenery + 3D 2026 Airport Runways, Terminal, Control Tower,
- * PAPI lights, and dynamic Weather Clouds & Rain.
+ * Builds the 2D Free Satellite Tile Scenery + ALL Nearby Global 2026 Airport Runways
+ * (with opaque shoulder/apron masks covering scenery runways completely),
+ * 3D ILS Marker Beacons (OM/MM/IM), Starfield Night Dome, Dynamic Clouds & Rain,
+ * and Live Graphics Quality Settings.
  */
 export function buildSatelliteWorld(
   initialAirport: AirportSpec,
@@ -144,17 +172,46 @@ export function buildSatelliteWorld(
   const root = new THREE.Group();
   root.name = 'satellite-world';
 
-  // Wide horizon ground backdrop underneath satellite tiles (deeply separated on Y to prevent Z-fighting)
-  const horizonBase = new THREE.Mesh(
-    new THREE.PlaneGeometry(180000, 180000),
-    new THREE.MeshStandardMaterial({ color: '#394c38', roughness: 0.96, metalness: 0 }),
-  );
+  let graphicsQuality: GraphicsQuality = isSoftwareGl ? 'medium' : 'high';
+  let currentOriginLat = initialAirport.lat;
+  let currentOriginLon = initialAirport.lon;
+
+  // Wide horizon ground backdrop underneath satellite tiles
+  const horizonMat = new THREE.MeshStandardMaterial({ color: '#394c38', roughness: 0.96, metalness: 0 });
+  const horizonBase = new THREE.Mesh(new THREE.PlaneGeometry(240000, 240000), horizonMat);
   horizonBase.rotation.x = -Math.PI / 2;
   horizonBase.position.y = -6.0;
   horizonBase.renderOrder = 0;
   root.add(horizonBase);
 
-  // 5x5 Free Satellite Tile Grid (proxied via /api/tiles/:z/:y/:x -> Esri World Imagery)
+  // Night Starfield Dome (visible smoothly during twilight & night)
+  const starCount = 900;
+  const starPositions = new Float32Array(starCount * 3);
+  for (let i = 0; i < starCount; i++) {
+    const theta = ((i * 2.3999632) % (Math.PI * 2));
+    const u = 0.08 + ((i * 0.6180339) % 1) * 0.92; // upper hemisphere only
+    const r = 38000;
+    const sinPhi = Math.sqrt(Math.max(0, 1 - u * u));
+    starPositions[i * 3] = Math.cos(theta) * sinPhi * r;
+    starPositions[i * 3 + 1] = u * r;
+    starPositions[i * 3 + 2] = Math.sin(theta) * sinPhi * r;
+  }
+  const starGeo = new THREE.BufferGeometry();
+  starGeo.setAttribute('position', new THREE.BufferAttribute(starPositions, 3));
+  const starMat = new THREE.PointsMaterial({
+    color: 0xe2e8f0,
+    size: 165,
+    sizeAttenuation: true,
+    transparent: true,
+    opacity: 0,
+    fog: false,
+    depthWrite: false,
+  });
+  const starField = new THREE.Points(starGeo, starMat);
+  starField.frustumCulled = false;
+  root.add(starField);
+
+  // Free Satellite Tile Grid (proxied via /api/tiles/:z/:y/:x -> Esri World Imagery)
   const tileGroup = new THREE.Group();
   root.add(tileGroup);
   const textureLoader = new THREE.TextureLoader();
@@ -167,6 +224,20 @@ export function buildSatelliteWorld(
   let lastCenterKey = '';
   let currentZoom = 14;
 
+  const getTileRadius = () => {
+    if (isSoftwareGl) return graphicsQuality === 'low' ? 1 : 2;
+    if (graphicsQuality === 'low') return 1;
+    if (graphicsQuality === 'ultra') return 3;
+    return 2;
+  };
+
+  const getQualityAnisotropy = () => {
+    if (graphicsQuality === 'low') return 1;
+    if (graphicsQuality === 'medium') return Math.min(4, maxAnisotropy);
+    if (graphicsQuality === 'high') return Math.min(8, maxAnisotropy);
+    return maxAnisotropy;
+  };
+
   const updateSatelliteTiles = (
     lat: number,
     lon: number,
@@ -174,20 +245,20 @@ export function buildSatelliteWorld(
     originLon: number,
     aglFt: number,
   ) => {
-    // Hysteresis prevents rapid zoom swapping / flicker around altitude thresholds
     if (currentZoom === 14 && aglFt > 3600) currentZoom = 12;
     else if (currentZoom === 12 && aglFt < 2600) currentZoom = 14;
     else if (currentZoom === 12 && aglFt > 10500) currentZoom = 11;
     else if (currentZoom === 11 && aglFt < 8200) currentZoom = 12;
 
     const zoom = currentZoom;
+    const radius = getTileRadius();
     const center = latLonToTile(lat, lon, zoom);
-    const centerKey = `${zoom}/${center.x}/${center.y}`;
+    const centerKey = `${zoom}/${radius}/${center.x}/${center.y}`;
     if (centerKey === lastCenterKey) return;
     lastCenterKey = centerKey;
 
-    const radius = isSoftwareGl ? 2 : 2; // 5x5 tile coverage around aircraft
     const neededKeys = new Set<string>();
+    const aniso = getQualityAnisotropy();
 
     for (let dx = -radius; dx <= radius; dx++) {
       for (let dy = -radius; dy <= radius; dy++) {
@@ -204,7 +275,7 @@ export function buildSatelliteWorld(
           const heightM = Math.max(10, Math.abs(se.z - nw.z));
 
           const fallbackTex = createProceduralSatelliteTile(tx, ty);
-          fallbackTex.anisotropy = maxAnisotropy;
+          fallbackTex.anisotropy = aniso;
           fallbackTex.wrapS = THREE.ClampToEdgeWrapping;
           fallbackTex.wrapT = THREE.ClampToEdgeWrapping;
 
@@ -218,7 +289,6 @@ export function buildSatelliteWorld(
             polygonOffsetUnits: 2,
           });
           const mesh = new THREE.Mesh(tileGeo, mat);
-          // Exact tile dimensions (no +1.5m overlap that caused coplanar seam Z-fighting!)
           mesh.scale.set(widthM, 1, heightM);
           mesh.position.set((nw.x + se.x) / 2, -1.2, (nw.z + se.z) / 2);
           mesh.renderOrder = 1;
@@ -227,7 +297,6 @@ export function buildSatelliteWorld(
 
           tileMeshes.set(key, { mesh, texture: fallbackTex });
 
-          // Stream real free Esri World Imagery 2D satellite tile through our same-origin proxy
           const tileUrl = `/api/tiles/${zoom}/${ty}/${tx}`;
           textureLoader.load(
             tileUrl,
@@ -238,7 +307,7 @@ export function buildSatelliteWorld(
                 return;
               }
               satTex.colorSpace = THREE.SRGBColorSpace;
-              satTex.anisotropy = maxAnisotropy;
+              satTex.anisotropy = getQualityAnisotropy();
               satTex.wrapS = THREE.ClampToEdgeWrapping;
               satTex.wrapT = THREE.ClampToEdgeWrapping;
               const mMat = entry.mesh.material as THREE.MeshStandardMaterial;
@@ -249,14 +318,13 @@ export function buildSatelliteWorld(
             },
             undefined,
             () => {
-              // Offline or blocked upstream: keep procedural satellite fallback silently
+              // Keep procedural fallback cleanly
             },
           );
         }
       }
     }
 
-    // Evict out-of-range tiles to keep memory bounded
     for (const [key, entry] of tileMeshes.entries()) {
       if (!neededKeys.has(key)) {
         tileGroup.remove(entry.mesh);
@@ -267,95 +335,142 @@ export function buildSatelliteWorld(
     }
   };
 
-  // Airport 3D Infrastructure Group (Runways, Taxiways, Terminal, ATC Tower, PAPI)
-  const airportGroup = new THREE.Group();
-  root.add(airportGroup);
-  const airportDisposables: { geometries: THREE.BufferGeometry[]; materials: THREE.Material[]; textures: THREE.Texture[] } = {
-    geometries: [],
-    materials: [],
-    textures: [],
-  };
+  // Multi-Airport 3D Infrastructure Manager (ALL nearby + flight-plan airports mounted simultaneously!)
+  const airportsRoot = new THREE.Group();
+  root.add(airportsRoot);
+  const mountedAirports = new Map<string, MountedAirportEntry>();
 
-  const clearAirport = () => {
-    while (airportGroup.children.length > 0) {
-      airportGroup.remove(airportGroup.children[0]);
-    }
-    airportDisposables.geometries.forEach((g) => g.dispose());
-    airportDisposables.materials.forEach((m) => m.dispose());
-    airportDisposables.textures.forEach((t) => t.dispose());
-    airportDisposables.geometries = [];
-    airportDisposables.materials = [];
-    airportDisposables.textures = [];
-  };
+  // Shared night-reactive emissive materials for airport lighting
+  const sharedEdgeLightMat = new THREE.MeshBasicMaterial({ color: 0xfef08a });
+  const sharedCenterLightMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+  const sharedThreshGreenMat = new THREE.MeshBasicMaterial({ color: 0x22c55e });
+  const sharedThreshRedMat = new THREE.MeshBasicMaterial({ color: 0xef4444 });
+  const sharedPapiRedMat = new THREE.MeshBasicMaterial({ color: 0xef4444 });
+  const sharedPapiWhiteMat = new THREE.MeshBasicMaterial({ color: 0xf8fafc });
+  const sharedGlassMat = new THREE.MeshStandardMaterial({
+    color: '#0284c7',
+    roughness: 0.14,
+    metalness: 0.65,
+    emissive: new THREE.Color('#0c4a6e'),
+    emissiveIntensity: 0.15,
+  });
+  const sharedOmMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8 }); // Outer Marker Blue
+  const sharedMmMat = new THREE.MeshBasicMaterial({ color: 0xf59e0b }); // Middle Marker Amber
+  const sharedImMat = new THREE.MeshBasicMaterial({ color: 0xf8fafc }); // Inner Marker White
 
-  const rebuildAirport = (airport: AirportSpec) => {
-    clearAirport();
-    lastCenterKey = ''; // Force satellite tiles to re-anchor at new airport
+  const buildSingleAirport = (airport: AirportSpec, originLat: number, originLon: number): MountedAirportEntry => {
+    const group = new THREE.Group();
+    group.name = `airport-${airport.icao}`;
+    const localPos = latLonToLocalMeters(originLat, originLon, airport.lat, airport.lon);
+    group.position.set(localPos.x, 0, localPos.z);
 
-    const apronMat = new THREE.MeshStandardMaterial({ color: '#333a45', roughness: 0.88, metalness: 0.05 });
+    const disposables = {
+      geometries: [] as THREE.BufferGeometry[],
+      materials: [] as THREE.Material[],
+      textures: [] as THREE.Texture[],
+    };
+
+    // Graded opaque tarmac & shoulder skirt material to completely cover underlying satellite runways
+    const vergeMaskMat = new THREE.MeshStandardMaterial({
+      color: '#2c333c',
+      roughness: 0.94,
+      metalness: 0.02,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1,
+    });
+    const apronMat = new THREE.MeshStandardMaterial({
+      color: '#343b46',
+      roughness: 0.88,
+      metalness: 0.05,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1,
+    });
     const concreteMat = new THREE.MeshStandardMaterial({ color: '#cbd5e1', roughness: 0.72, metalness: 0.1 });
-    const glassMat = new THREE.MeshStandardMaterial({ color: '#0284c7', roughness: 0.12, metalness: 0.65 });
     const roofMat = new THREE.MeshStandardMaterial({ color: '#475569', roughness: 0.6, metalness: 0.28 });
-    const papiRed = new THREE.MeshBasicMaterial({ color: 0xef4444 });
-    const papiWhite = new THREE.MeshBasicMaterial({ color: 0xf8fafc });
-    const edgeLightMat = new THREE.MeshBasicMaterial({ color: 0xfef08a });
-    airportDisposables.materials.push(apronMat, concreteMat, glassMat, roofMat, papiRed, papiWhite, edgeLightMat);
+    disposables.materials.push(vergeMaskMat, apronMat, concreteMat, roofMat);
 
-    // Build all 2026 Runways for this airport
+    // Build EVERY 2026 runway of this airport with full opaque cover over scenery!
     airport.runways.forEach((rwy, idx) => {
       const rwyGroup = new THREE.Group();
       rwyGroup.position.set(rwy.offsetX, 0, rwy.offsetZ);
       rwyGroup.rotation.y = -THREE.MathUtils.degToRad(rwy.headingDeg);
 
-      const tex = createRunwayTexture(rwy, maxAnisotropy);
-      airportDisposables.textures.push(tex);
+      // 1. Wide Opaque Runway Shoulder / Overrun Cover Mask (completely covers scenery runway underneath!)
+      const coverWidth = rwy.widthM + 54;
+      const coverLength = rwy.lengthM + 340;
+      const coverGeo = new THREE.PlaneGeometry(coverWidth, coverLength);
+      coverGeo.rotateX(-Math.PI / 2);
+      disposables.geometries.push(coverGeo);
+      const coverMesh = new THREE.Mesh(coverGeo, vergeMaskMat);
+      coverMesh.position.y = -0.18;
+      coverMesh.renderOrder = 2;
+      coverMesh.receiveShadow = true;
+      rwyGroup.add(coverMesh);
 
-      const rwyGeo = new THREE.PlaneGeometry(rwy.widthM, rwy.lengthM);
+      // 2. Crisp Painted 2026 Runway Surface (slightly wider + blast pads to cleanly seal edges)
+      const tex = createRunwayTexture(rwy, getQualityAnisotropy());
+      disposables.textures.push(tex);
+      const rwyGeo = new THREE.PlaneGeometry(rwy.widthM + 12, rwy.lengthM + 110);
       rwyGeo.rotateX(-Math.PI / 2);
       const rwyMat = new THREE.MeshStandardMaterial({
         map: tex,
         color: 0xffffff,
-        roughness: 0.85,
+        roughness: 0.84,
         metalness: 0.05,
         polygonOffset: true,
-        polygonOffsetFactor: -2,
-        polygonOffsetUnits: -2,
+        polygonOffsetFactor: -3,
+        polygonOffsetUnits: -3,
       });
-      airportDisposables.geometries.push(rwyGeo);
-      airportDisposables.materials.push(rwyMat);
+      disposables.geometries.push(rwyGeo);
+      disposables.materials.push(rwyMat);
 
       const rwyMesh = new THREE.Mesh(rwyGeo, rwyMat);
-      rwyMesh.position.y = 0.0; // Exact y=0.00m runway datum
+      rwyMesh.position.y = 0.0; // Exact y=0.00m datum
       rwyMesh.renderOrder = 3;
       rwyMesh.receiveShadow = true;
       rwyGroup.add(rwyMesh);
 
-      // Parallel taxiway & connectors for primary runway
-      if (idx === 0) {
-        const taxiGeo = new THREE.PlaneGeometry(24, rwy.lengthM * 0.92);
-        taxiGeo.rotateX(-Math.PI / 2);
-        airportDisposables.geometries.push(taxiGeo);
-        const taxiMesh = new THREE.Mesh(taxiGeo, apronMat);
-        taxiMesh.position.set(rwy.widthM * 1.9, -0.25, 0);
-        taxiMesh.renderOrder = 2;
-        taxiMesh.receiveShadow = true;
-        rwyGroup.add(taxiMesh);
+      // 3. Parallel Taxiway + High-Speed Exit Connectors for EVERY runway
+      const taxiSide = idx % 2 === 0 ? 1 : -1;
+      const taxiOffsetX = taxiSide * (rwy.widthM * 1.6 + 32);
+      const taxiGeo = new THREE.PlaneGeometry(26, rwy.lengthM * 0.94);
+      taxiGeo.rotateX(-Math.PI / 2);
+      disposables.geometries.push(taxiGeo);
+      const taxiMesh = new THREE.Mesh(taxiGeo, apronMat);
+      taxiMesh.position.set(taxiOffsetX, -0.14, 0);
+      taxiMesh.renderOrder = 2;
+      taxiMesh.receiveShadow = true;
+      rwyGroup.add(taxiMesh);
 
-        // Terminal Complex beside taxiway (composite multi-part landmark)
+      // Taxiway cross-connectors
+      const connGeo = new THREE.PlaneGeometry(Math.abs(taxiOffsetX), 20);
+      connGeo.rotateX(-Math.PI / 2);
+      disposables.geometries.push(connGeo);
+      for (const frac of [-0.42, -0.15, 0.15, 0.42]) {
+        const conn = new THREE.Mesh(connGeo, apronMat);
+        conn.position.set(taxiOffsetX * 0.5, -0.14, rwy.lengthM * frac);
+        conn.renderOrder = 2;
+        rwyGroup.add(conn);
+      }
+
+      // 4. Terminal Complex & Tall ATC Tower beside primary runway
+      if (idx === 0) {
         const termGroup = new THREE.Group();
-        termGroup.position.set(rwy.widthM * 4.5, 0, -rwy.lengthM * 0.08);
+        termGroup.position.set(rwy.widthM * 4.5 + 30, 0, -rwy.lengthM * 0.08);
 
         const baseGeo = new THREE.BoxGeometry(85, 18, 280);
         const roofGeo = new THREE.BoxGeometry(92, 3, 290);
-        const facadeGeo = new THREE.BoxGeometry(86.2, 10, 268);
-        airportDisposables.geometries.push(baseGeo, roofGeo, facadeGeo);
+        const facadeGeo = new THREE.BoxGeometry(86.4, 10, 268);
+        disposables.geometries.push(baseGeo, roofGeo, facadeGeo);
 
         const termBody = new THREE.Mesh(baseGeo, concreteMat);
         termBody.position.y = 9;
         termBody.castShadow = true;
         termGroup.add(termBody);
 
-        const termGlass = new THREE.Mesh(facadeGeo, glassMat);
+        const termGlass = new THREE.Mesh(facadeGeo, sharedGlassMat);
         termGlass.position.y = 11;
         termGroup.add(termGlass);
 
@@ -364,22 +479,22 @@ export function buildSatelliteWorld(
         termGroup.add(termRoof);
         rwyGroup.add(termGroup);
 
-        // Iconic Tall ATC Control Tower Landmark (visible right ahead-right from spawn!)
+        // Tall ATC Control Tower
         const towerGroup = new THREE.Group();
-        towerGroup.position.set(rwy.widthM * 3.2, 0, rwy.lengthM * 0.18);
+        towerGroup.position.set(rwy.widthM * 3.2 + 24, 0, rwy.lengthM * 0.18);
 
         const shaftGeo = new THREE.CylinderGeometry(4.5, 6.8, 52, 12);
         const cabGeo = new THREE.CylinderGeometry(11.5, 8.2, 8.5, 12);
         const capGeo = new THREE.ConeGeometry(12.2, 4.5, 12);
         const radarGeo = new THREE.SphereGeometry(2.8, 12, 10);
-        airportDisposables.geometries.push(shaftGeo, cabGeo, capGeo, radarGeo);
+        disposables.geometries.push(shaftGeo, cabGeo, capGeo, radarGeo);
 
         const shaft = new THREE.Mesh(shaftGeo, concreteMat);
         shaft.position.y = 26;
         shaft.castShadow = true;
         towerGroup.add(shaft);
 
-        const cab = new THREE.Mesh(cabGeo, glassMat);
+        const cab = new THREE.Mesh(cabGeo, sharedGlassMat);
         cab.position.y = 55;
         towerGroup.add(cab);
 
@@ -391,42 +506,150 @@ export function buildSatelliteWorld(
         radome.position.y = 65;
         towerGroup.add(radome);
         rwyGroup.add(towerGroup);
+
+        // 5. 3D ILS Marker Beacons along extended approach centerline (OM 4.0 NM, MM 0.6 NM, IM 0.18 NM)
+        const beaconHutGeo = new THREE.BoxGeometry(5, 3.2, 5);
+        const beaconBeamGeo = new THREE.CylinderGeometry(1.1, 2.2, 14, 8);
+        disposables.geometries.push(beaconHutGeo, beaconBeamGeo);
+        const thresholdZ = rwy.lengthM * 0.42;
+        const markerSpecs: { nm: number; mat: THREE.Material }[] = [
+          { nm: 0.18, mat: sharedImMat }, // Inner Marker
+          { nm: 0.6, mat: sharedMmMat }, // Middle Marker
+          { nm: 4.0, mat: sharedOmMat }, // Outer Marker
+        ];
+        for (const m of markerSpecs) {
+          const zPos = thresholdZ + m.nm * 1852;
+          const hut = new THREE.Mesh(beaconHutGeo, concreteMat);
+          hut.position.set(0, 1.6, zPos);
+          rwyGroup.add(hut);
+
+          const lamp = new THREE.Mesh(beaconBeamGeo, m.mat);
+          lamp.position.set(0, 10.2, zPos);
+          rwyGroup.add(lamp);
+        }
       }
 
-      // PAPI Approach Lights (4-light bar on left of touchdown zone)
-      const papiGeo = new THREE.BoxGeometry(1.8, 1.2, 1.8);
-      airportDisposables.geometries.push(papiGeo);
+      // 6. PAPI Approach Lights (both ends so approaches from either direction see PAPI!)
+      const papiGeo = new THREE.BoxGeometry(2.2, 1.4, 2.2);
+      disposables.geometries.push(papiGeo);
       for (let p = 0; p < 4; p++) {
-        const lamp = new THREE.Mesh(papiGeo, p < 2 ? papiWhite : papiRed);
-        lamp.position.set(-(rwy.widthM / 2 + 12 + p * 4.5), 0.6, rwy.lengthM * 0.32);
+        const lamp = new THREE.Mesh(papiGeo, p < 2 ? sharedPapiWhiteMat : sharedPapiRedMat);
+        lamp.position.set(-(rwy.widthM / 2 + 14 + p * 4.8), 0.7, rwy.lengthM * 0.34);
         rwyGroup.add(lamp);
       }
 
-      // Instanced Runway Edge Lights
-      const numPairs = Math.floor(rwy.lengthM / 120);
-      const lightGeo = new THREE.BoxGeometry(0.9, 0.7, 0.9);
-      airportDisposables.geometries.push(lightGeo);
-      const edgeInst = new THREE.InstancedMesh(lightGeo, edgeLightMat, numPairs * 2);
+      // 7. Instanced Runway Edge Lights, Centerline Lights, and Threshold Green/Red Bars
+      const numPairs = Math.floor(rwy.lengthM / 110);
+      const lightGeo = new THREE.BoxGeometry(1.15, 0.85, 1.15);
+      disposables.geometries.push(lightGeo);
+      const edgeInst = new THREE.InstancedMesh(lightGeo, sharedEdgeLightMat, numPairs * 2);
+      const centerInst = new THREE.InstancedMesh(lightGeo, sharedCenterLightMat, numPairs);
       const dummy = new THREE.Object3D();
       let idxLight = 0;
       for (let i = 0; i < numPairs; i++) {
-        const lz = -rwy.lengthM / 2 + 60 + i * 120;
+        const lz = -rwy.lengthM / 2 + 55 + i * 110;
         for (const side of [-1, 1]) {
-          dummy.position.set(side * (rwy.widthM / 2 + 1.8), 0.35, lz);
+          dummy.position.set(side * (rwy.widthM / 2 + 4.5), 0.45, lz);
           dummy.updateMatrix();
           edgeInst.setMatrixAt(idxLight++, dummy.matrix);
         }
+        dummy.position.set(0, 0.2, lz);
+        dummy.updateMatrix();
+        centerInst.setMatrixAt(i, dummy.matrix);
       }
       edgeInst.instanceMatrix.needsUpdate = true;
       edgeInst.computeBoundingSphere();
+      centerInst.instanceMatrix.needsUpdate = true;
+      centerInst.computeBoundingSphere();
       rwyGroup.add(edgeInst);
+      rwyGroup.add(centerInst);
 
-      airportGroup.add(rwyGroup);
+      // Threshold green lights (approach end) + red end lights (departure end)
+      const threshBarGeo = new THREE.BoxGeometry(rwy.widthM * 0.9, 0.75, 1.6);
+      disposables.geometries.push(threshBarGeo);
+      const greenBar = new THREE.Mesh(threshBarGeo, sharedThreshGreenMat);
+      greenBar.position.set(0, 0.4, rwy.lengthM * 0.5);
+      rwyGroup.add(greenBar);
+
+      const redBar = new THREE.Mesh(threshBarGeo, sharedThreshRedMat);
+      redBar.position.set(0, 0.4, -rwy.lengthM * 0.5);
+      rwyGroup.add(redBar);
+
+      group.add(rwyGroup);
     });
+
+    return { group, airport, disposables };
   };
 
-  // Dynamic Cumulus Cloud Layer (3-puff organic cloud clusters following aircraft horizontally)
-  const cloudClusterCount = 36;
+  const unmountAllAirports = () => {
+    for (const entry of mountedAirports.values()) {
+      airportsRoot.remove(entry.group);
+      entry.disposables.geometries.forEach((g) => g.dispose());
+      entry.disposables.materials.forEach((m) => m.dispose());
+      entry.disposables.textures.forEach((t) => t.dispose());
+    }
+    mountedAirports.clear();
+  };
+
+  const syncNearbyAirports = (
+    lat: number,
+    lon: number,
+    originLat: number,
+    originLon: number,
+    priorityIcaos: string[] = [],
+  ) => {
+    // Re-anchor all mounted airports if origin changed
+    if (Math.abs(originLat - currentOriginLat) > 0.0001 || Math.abs(originLon - currentOriginLon) > 0.0001) {
+      currentOriginLat = originLat;
+      currentOriginLon = originLon;
+      unmountAllAirports();
+    }
+
+    const wanted = new Set<string>(priorityIcaos);
+    for (const ap of AIRPORTS) {
+      const distNm = haversineNm(lat, lon, ap.lat, ap.lon);
+      if (distNm < 90) {
+        wanted.add(ap.icao);
+      }
+    }
+
+    // Mount any newly wanted airports
+    for (const icao of wanted) {
+      if (!mountedAirports.has(icao)) {
+        const ap = AIRPORTS.find((a) => a.icao === icao);
+        if (ap) {
+          const entry = buildSingleAirport(ap, originLat, originLon);
+          airportsRoot.add(entry.group);
+          mountedAirports.set(icao, entry);
+        }
+      }
+    }
+
+    // Unmount faraway airports (> 130 NM and not in priority list)
+    for (const [icao, entry] of mountedAirports.entries()) {
+      if (!wanted.has(icao)) {
+        const distNm = haversineNm(lat, lon, entry.airport.lat, entry.airport.lon);
+        if (distNm > 130) {
+          airportsRoot.remove(entry.group);
+          entry.disposables.geometries.forEach((g) => g.dispose());
+          entry.disposables.materials.forEach((m) => m.dispose());
+          entry.disposables.textures.forEach((t) => t.dispose());
+          mountedAirports.delete(icao);
+        }
+      }
+    }
+  };
+
+  const rebuildAirport = (airport: AirportSpec) => {
+    currentOriginLat = airport.lat;
+    currentOriginLon = airport.lon;
+    unmountAllAirports();
+    lastCenterKey = '';
+    syncNearbyAirports(airport.lat, airport.lon, airport.lat, airport.lon, [airport.icao]);
+  };
+
+  // Dynamic Cumulus Cloud Layer
+  const cloudClusterCount = 42;
   const puffsPerCluster = 3;
   const cloudCount = cloudClusterCount * puffsPerCluster;
   const cloudGeo = new THREE.IcosahedronGeometry(1, 2);
@@ -443,12 +666,11 @@ export function buildSatelliteWorld(
   const cloudOffsets: { dx: number; dz: number; y: number; sx: number; sy: number; sz: number }[] = [];
   for (let i = 0; i < cloudClusterCount; i++) {
     const angle = (i / cloudClusterCount) * Math.PI * 2 + (i % 7) * 0.37;
-    const radius = 1900 + ((i * 521) % 8500);
+    const radius = 1900 + ((i * 521) % 9000);
     const baseDx = Math.cos(angle) * radius;
     const baseDz = Math.sin(angle) * radius;
     const baseY = 920 + ((i * 197) % 1600);
     const baseS = 180 + ((i * 43) % 240);
-    // Center puff + two flank puffs for natural cumulus silhouette
     cloudOffsets.push({ dx: baseDx, dz: baseDz, y: baseY + 18, sx: baseS, sy: baseS * 0.28, sz: baseS * 0.85 });
     cloudOffsets.push({
       dx: baseDx - baseS * 0.55,
@@ -469,7 +691,7 @@ export function buildSatelliteWorld(
   }
   root.add(cloudInst);
 
-  // Weather Rain Streaks (visible only when precipMm > 0)
+  // Weather Rain Streaks
   const rainCount = 120;
   const rainGeo = new THREE.CylinderGeometry(0.06, 0.06, 5.5, 4);
   const rainMat = new THREE.MeshBasicMaterial({
@@ -488,19 +710,68 @@ export function buildSatelliteWorld(
   root.add(rainInst);
 
   const dummy = new THREE.Object3D();
+  const dayHorizonCol = new THREE.Color('#394c38');
+  const nightHorizonCol = new THREE.Color('#090f1a');
+  const dayCloudCol = new THREE.Color('#f8fafc');
+  const stormCloudCol = new THREE.Color('#94a3b8');
+  const duskCloudCol = new THREE.Color('#f59e0b');
+  const nightCloudCol = new THREE.Color('#1e293b');
+  const _tmpCol = new THREE.Color();
 
   rebuildAirport(initialAirport);
+
+  let airportSyncAccumSec = 0;
 
   return {
     root,
     rebuildAirport,
-    update(lat, lon, originLat, originLon, aglFt, weather, dt) {
+    setGraphicsQuality(quality: GraphicsQuality) {
+      graphicsQuality = quality;
+      lastCenterKey = ''; // Trigger tile grid radius / anisotropy refresh
+    },
+    update(lat, lon, originLat, originLon, aglFt, weather, solar, dt, priorityIcaos = []) {
       updateSatelliteTiles(lat, lon, originLat, originLon, aglFt);
 
-      // Anchor cloud deck around aircraft horizontal position
+      // Periodically sync all nearby global airports (every ~1.5s)
+      airportSyncAccumSec += dt;
+      if (airportSyncAccumSec > 1.5 || mountedAirports.size === 0) {
+        airportSyncAccumSec = 0;
+        syncNearbyAirports(lat, lon, originLat, originLon, priorityIcaos);
+      }
+
       const local = latLonToLocalMeters(originLat, originLon, lat, lon);
-      const visibleClouds = Math.max(4, Math.round((weather.cloudCoverPct / 100) * cloudCount));
-      cloudMat.color.setHex(weather.condition === 'STORM' || weather.condition === 'RAIN' ? 0x94a3b8 : 0xf8fafc);
+
+      // Day/Night Horizon, Starfield, & Airport Night Lights
+      horizonMat.color.copy(nightHorizonCol).lerp(dayHorizonCol, solar.dayFactor);
+      starField.position.set(local.x, 0, local.z);
+      starMat.opacity = Math.max(0, (0.35 - solar.dayFactor) / 0.35) * 0.92;
+      starField.visible = starMat.opacity > 0.02;
+
+      // Brighten terminal/tower window glow and runway lights at dusk/night
+      sharedGlassMat.emissiveIntensity = solar.lightsOn ? 1.15 : 0.12;
+      sharedEdgeLightMat.color.setHex(solar.lightsOn ? 0xfef08a : 0xd9c97a);
+      sharedCenterLightMat.color.setHex(solar.lightsOn ? 0xffffff : 0x94a3b8);
+
+      // Cloud density scaled by Graphics Quality preset
+      const qualityCloudScale =
+        graphicsQuality === 'low'
+          ? 0.35
+          : graphicsQuality === 'medium'
+            ? 0.65
+            : graphicsQuality === 'high'
+              ? 1.0
+              : 1.0;
+      const visibleClouds = Math.max(
+        4,
+        Math.round((weather.cloudCoverPct / 100) * cloudCount * qualityCloudScale),
+      );
+
+      _tmpCol.copy(weather.condition === 'STORM' || weather.condition === 'RAIN' ? stormCloudCol : dayCloudCol);
+      if (solar.twilightFactor > 0.15) {
+        _tmpCol.lerp(duskCloudCol, solar.twilightFactor * 0.45);
+      }
+      _tmpCol.lerp(nightCloudCol, 1 - solar.dayFactor);
+      cloudMat.color.copy(_tmpCol);
 
       for (let i = 0; i < cloudCount; i++) {
         const c = cloudOffsets[i];
@@ -516,10 +787,10 @@ export function buildSatelliteWorld(
       }
       cloudInst.instanceMatrix.needsUpdate = true;
 
-      // Rain effect when precipitating
+      // Rain streaks
       const isRaining = weather.precipMm > 0.2 || weather.condition === 'RAIN' || weather.condition === 'STORM';
-      rainInst.visible = isRaining;
-      if (isRaining) {
+      rainInst.visible = isRaining && graphicsQuality !== 'low';
+      if (rainInst.visible) {
         const altM = aglFt / 3.28084;
         for (let i = 0; i < rainCount; i++) {
           const r = rainOffsets[i];
@@ -534,7 +805,7 @@ export function buildSatelliteWorld(
       }
     },
     dispose() {
-      clearAirport();
+      unmountAllAirports();
       for (const entry of tileMeshes.values()) {
         (entry.mesh.material as THREE.Material).dispose();
         entry.texture.dispose();
@@ -542,11 +813,23 @@ export function buildSatelliteWorld(
       tileMeshes.clear();
       tileGeo.dispose();
       horizonBase.geometry.dispose();
-      (horizonBase.material as THREE.Material).dispose();
+      horizonMat.dispose();
+      starGeo.dispose();
+      starMat.dispose();
       cloudGeo.dispose();
       cloudMat.dispose();
       rainGeo.dispose();
       rainMat.dispose();
+      sharedEdgeLightMat.dispose();
+      sharedCenterLightMat.dispose();
+      sharedThreshGreenMat.dispose();
+      sharedThreshRedMat.dispose();
+      sharedPapiRedMat.dispose();
+      sharedPapiWhiteMat.dispose();
+      sharedGlassMat.dispose();
+      sharedOmMat.dispose();
+      sharedMmMat.dispose();
+      sharedImMat.dispose();
     },
   };
 }

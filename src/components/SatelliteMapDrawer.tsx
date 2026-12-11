@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Crosshair, Minus, Plus, Trash2, X } from 'lucide-react';
 import { AIRPORTS } from '../data/airports';
 import { FlightState } from '../sim/flightPhysics';
-import { FlightPlan, haversineNm } from '../sim/navigation';
+import { FlightPlan, haversineNm, localMetersToLatLon } from '../sim/navigation';
 import { TrafficContact } from '../sim/tcas';
 import { FlightTrailPoint } from './FlightCanvas';
 
@@ -98,7 +98,6 @@ export function SatelliteMapDrawer({
         if (cached && cached !== 'error' && cached.complete && cached.naturalWidth > 0) {
           ctx.drawImage(cached, drawX, drawY, TILE_SIZE, TILE_SIZE);
         } else {
-          // Subtle tactical grid fallback while tile loads
           ctx.strokeStyle = 'rgba(56, 189, 248, 0.14)';
           ctx.lineWidth = 1;
           ctx.strokeRect(drawX, drawY, TILE_SIZE, TILE_SIZE);
@@ -115,7 +114,6 @@ export function SatelliteMapDrawer({
       }
     }
 
-    // Subtle dark veil so flight trace & aviation overlays read with sharp contrast
     ctx.fillStyle = 'rgba(6, 12, 22, 0.22)';
     ctx.fillRect(0, 0, w, h);
 
@@ -127,12 +125,39 @@ export function SatelliteMapDrawer({
       };
     };
 
-    // 2. Global Airports Overlay (ICAO + dots)
+    // 2. Global Airports & ALL 2026 Runways Overlay
     ctx.font = 'bold 11px monospace';
     ctx.textAlign = 'center';
     for (const ap of AIRPORTS) {
       const pt = project(ap.lat, ap.lon);
-      if (pt.x < -40 || pt.x > w + 40 || pt.y < -40 || pt.y > h + 40) continue;
+      if (pt.x < -80 || pt.x > w + 80 || pt.y < -80 || pt.y > h + 80) continue;
+
+      // Render every runway strip for this airport
+      for (const rwy of ap.runways) {
+        const rad = (rwy.headingDeg * Math.PI) / 180;
+        const halfL = rwy.lengthM * 0.5;
+        const p1Geo = localMetersToLatLon(
+          ap.lat,
+          ap.lon,
+          rwy.offsetX - Math.sin(rad) * halfL,
+          rwy.offsetZ + Math.cos(rad) * halfL,
+        );
+        const p2Geo = localMetersToLatLon(
+          ap.lat,
+          ap.lon,
+          rwy.offsetX + Math.sin(rad) * halfL,
+          rwy.offsetZ - Math.cos(rad) * halfL,
+        );
+        const p1 = project(p1Geo.lat, p1Geo.lon);
+        const p2 = project(p2Geo.lat, p2Geo.lon);
+        ctx.strokeStyle = '#f8fafc';
+        ctx.lineWidth = zoom >= 12 ? 3.5 : 2;
+        ctx.beginPath();
+        ctx.moveTo(p1.x, p1.y);
+        ctx.lineTo(p2.x, p2.y);
+        ctx.stroke();
+      }
+
       ctx.fillStyle = '#0f172a';
       ctx.strokeStyle = '#38bdf8';
       ctx.lineWidth = 2;

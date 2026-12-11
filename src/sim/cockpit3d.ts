@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { AircraftSpec } from '../data/aircraft';
 import { FlightControlsInput, FlightState } from './flightPhysics';
+import { IlsGuidance } from './ilsAndMarkers';
 import { FlightPlan, headingDeltaDeg, initialBearingDeg } from './navigation';
 import { TcasAssessment } from './tcas';
 
@@ -20,7 +21,9 @@ export interface InteractiveCockpitRig {
     state: FlightState,
     input: FlightControlsInput,
     tcas: TcasAssessment,
+    ils: IlsGuidance | null,
     flightPlan: FlightPlan | null,
+    lightsOn: boolean,
     timeSec: number,
   ) => void;
   setHovered: (controlId: CockpitControlId | null) => void;
@@ -617,7 +620,12 @@ export function buildInteractiveCockpit(spec: AircraftSpec, maxAnisotropy: numbe
 
   let lastScreenRedrawMs = 0;
 
-  const drawPfd = (state: FlightState, input: FlightControlsInput, tcas: TcasAssessment) => {
+  const drawPfd = (
+    state: FlightState,
+    input: FlightControlsInput,
+    tcas: TcasAssessment,
+    ils: IlsGuidance | null,
+  ) => {
     const w = pfdCanvas.width;
     const h = pfdCanvas.height;
     pfdCtx.clearRect(0, 0, w, h);
@@ -689,16 +697,66 @@ export function buildInteractiveCockpit(spec: AircraftSpec, maxAnisotropy: numbe
     pfdCtx.lineTo(204, 182);
     pfdCtx.stroke();
 
+    // Live ILS Localizer (Bottom) & Glideslope (Right) Scales + Magenta Diamonds when ILS is ON
+    if (input.ilsEnabled && ils) {
+      // Localizer scale bar
+      pfdCtx.strokeStyle = 'rgba(255,255,255,0.6)';
+      pfdCtx.lineWidth = 1.5;
+      for (const d of [-2, -1, 1, 2]) {
+        pfdCtx.beginPath();
+        pfdCtx.arc(192 + d * 24, 286, 3, 0, Math.PI * 2);
+        pfdCtx.stroke();
+      }
+      const locX = 192 - Math.max(-2.5, Math.min(2.5, ils.locDots)) * 24;
+      pfdCtx.fillStyle = '#e879f9';
+      pfdCtx.beginPath();
+      pfdCtx.moveTo(locX, 278);
+      pfdCtx.lineTo(locX + 7, 286);
+      pfdCtx.lineTo(locX, 294);
+      pfdCtx.lineTo(locX - 7, 286);
+      pfdCtx.closePath();
+      pfdCtx.fill();
+
+      // Glideslope scale bar
+      for (const d of [-2, -1, 1, 2]) {
+        pfdCtx.beginPath();
+        pfdCtx.arc(298, 172 + d * 24, 3, 0, Math.PI * 2);
+        pfdCtx.stroke();
+      }
+      const gsY = 172 + Math.max(-2.5, Math.min(2.5, ils.gsDots)) * 24;
+      pfdCtx.fillStyle = '#e879f9';
+      pfdCtx.beginPath();
+      pfdCtx.moveTo(298, gsY - 7);
+      pfdCtx.lineTo(305, gsY);
+      pfdCtx.lineTo(298, gsY + 7);
+      pfdCtx.lineTo(291, gsY);
+      pfdCtx.closePath();
+      pfdCtx.fill();
+    }
+
+    // Marker Beacon Annunciator Badge (OM Blue / MM Amber / IM White)
+    if (ils?.markerBeacon) {
+      const mColor =
+        ils.markerBeacon === 'OM' ? '#38bdf8' : ils.markerBeacon === 'MM' ? '#f59e0b' : '#f8fafc';
+      pfdCtx.fillStyle = mColor;
+      pfdCtx.fillRect(262, 50, 44, 24);
+      pfdCtx.fillStyle = '#020617';
+      pfdCtx.font = 'bold 16px monospace';
+      pfdCtx.textAlign = 'center';
+      pfdCtx.fillText(ils.markerBeacon, 284, 67);
+    }
+
     // Speed Tape (Left)
     pfdCtx.fillStyle = '#0f172a';
     pfdCtx.fillRect(0, 42, 70, 260);
     pfdCtx.fillStyle = '#38bdf8';
-    pfdCtx.font = 'bold 22px monospace';
+    pfdCtx.font = 'bold 21px monospace';
     pfdCtx.textAlign = 'right';
-    pfdCtx.fillText(String(Math.round(state.iasKt)), 62, 178);
+    pfdCtx.fillText(String(Math.round(state.tasKt)), 64, 178);
     pfdCtx.fillStyle = '#94a3b8';
-    pfdCtx.font = '12px monospace';
-    pfdCtx.fillText(`M${state.mach.toFixed(2)}`, 62, 290);
+    pfdCtx.font = '11px monospace';
+    pfdCtx.fillText(`IAS${Math.round(state.iasKt)}`, 64, 200);
+    pfdCtx.fillText(`M${state.mach.toFixed(2)}`, 64, 290);
 
     // Altitude Tape (Right)
     pfdCtx.fillStyle = '#0f172a';
@@ -712,25 +770,34 @@ export function buildInteractiveCockpit(spec: AircraftSpec, maxAnisotropy: numbe
     const vsSign = state.vsFpm >= 0 ? '+' : '';
     pfdCtx.fillText(`${vsSign}${Math.round(state.vsFpm)}`, 318, 204);
 
-    // Top Flight Mode Annunciator (FMA)
+    // Top Flight Mode Annunciator (FMA) — Separate AP, A/T, and ILS indicators!
     pfdCtx.fillStyle = '#020617';
     pfdCtx.fillRect(0, 0, w, 40);
-    pfdCtx.font = 'bold 16px monospace';
+    pfdCtx.font = 'bold 14px monospace';
     pfdCtx.textAlign = 'left';
     pfdCtx.fillStyle = input.autopilot ? '#22c55e' : '#64748b';
-    pfdCtx.fillText(input.autopilot ? 'AP ENG' : 'MANUAL', 12, 26);
+    pfdCtx.fillText(input.autopilot ? 'AP' : 'MAN', 10, 25);
 
-    pfdCtx.fillStyle = state.stalling ? '#ef4444' : state.overspeed ? '#f59e0b' : '#38bdf8';
+    pfdCtx.fillStyle = input.autothrottle ? '#38bdf8' : '#64748b';
+    pfdCtx.fillText(input.autothrottle ? 'A/T' : 'THR', 54, 25);
+
+    pfdCtx.fillStyle = state.stalling ? '#ef4444' : state.overspeed ? '#f59e0b' : '#e2e8f0';
     pfdCtx.textAlign = 'center';
     pfdCtx.fillText(
-      state.stalling ? 'STALL' : state.overspeed ? 'OVERSPEED' : `THR ${Math.round(input.throttle * 100)}%`,
-      192,
-      26,
+      state.stalling
+        ? 'STALL'
+        : state.overspeed
+          ? 'OVERSPEED'
+          : input.ilsEnabled
+            ? `ILS ${ils?.locCaptured ? 'LOC' : 'ARM'}${ils?.gsCaptured ? '/GS' : ''}`
+            : `THR ${Math.round(state.effectiveThrottle * 100)}%`,
+      198,
+      25,
     );
 
     pfdCtx.textAlign = 'right';
     pfdCtx.fillStyle = '#f1f5f9';
-    pfdCtx.fillText(`FLAP ${input.flaps * 10}`, 372, 26);
+    pfdCtx.fillText(`FLP ${input.flaps * 10}`, 374, 25);
 
     // Bottom Heading & Status Bar
     pfdCtx.fillStyle = '#020617';
@@ -874,7 +941,10 @@ export function buildInteractiveCockpit(spec: AircraftSpec, maxAnisotropy: numbe
   return {
     root,
     interactables,
-    update(state, input, tcas, flightPlan, timeSec) {
+    update(state, input, tcas, ils, flightPlan, lightsOn, timeSec) {
+      // Night cockpit dome flood light boost
+      panelLight.intensity = lightsOn ? 2.4 : 1.1;
+
       // 1. Animate 3D Control Stick / Yoke
       const targetPitchRot = -input.pitchInput * 0.32;
       const targetRollRot = -input.rollInput * 0.42;
@@ -889,10 +959,10 @@ export function buildInteractiveCockpit(spec: AircraftSpec, maxAnisotropy: numbe
         }
       }
 
-      // 2. Animate 3D Throttle Levers (0 = back +0.55 rad, 1 = full forward -0.55 rad)
+      // 2. Animate 3D Throttle Levers (reflects Autothrottle movement too!)
       throttlePivot.rotation.x = THREE.MathUtils.lerp(
         throttlePivot.rotation.x,
-        0.55 - input.throttle * 1.1,
+        0.55 - state.effectiveThrottle * 1.1,
         0.2,
       );
 
@@ -907,28 +977,22 @@ export function buildInteractiveCockpit(spec: AircraftSpec, maxAnisotropy: numbe
       brkHandle.rotation.y = input.parkingBrake ? Math.PI / 2 : 0;
 
       // 4. Update all 6 Physical 3D Analog Gauges
-      // ASI Needle
-      const asiNorm = Math.min(1, state.iasKt / maxAsi);
+      const asiNorm = Math.min(1, state.tasKt / maxAsi);
       asiGauge.needlePivot.rotation.z = -THREE.MathUtils.degToRad(asiNorm * 336);
 
-      // 3D Attitude Horizon Disc
       attHorizon.rotation.z = THREE.MathUtils.degToRad(-state.rollDeg);
       attHorizon.position.y = THREE.MathUtils.clamp(state.pitchDeg * 0.0018, -0.04, 0.04);
 
-      // Altimeter Dual Needles (1000ft/rev & 10000ft/rev)
       altGauge.needlePivot.rotation.z = -((state.altFt % 1000) / 1000) * Math.PI * 2;
       if (altGauge.secondaryPivot) {
         altGauge.secondaryPivot.rotation.z = -((state.altFt % 10000) / 10000) * Math.PI * 2;
       }
 
-      // HSI Rotating Compass Rose
       hsiCard.rotation.z = THREE.MathUtils.degToRad(state.headingDeg);
 
-      // VSI Needle (-4000 to +4000 FPM -> 180° to 360°/0°)
       const vsClamped = THREE.MathUtils.clamp(state.vsFpm / 4000, -1, 1);
       vsiGauge.needlePivot.rotation.z = THREE.MathUtils.degToRad(90 - vsClamped * 90);
 
-      // Engine N1 Needle
       const n1Norm = THREE.MathUtils.clamp(state.engineN1Pct / 100, 0, 1.05);
       n1Gauge.needlePivot.rotation.z = -THREE.MathUtils.degToRad(210 + n1Norm * 240);
 
@@ -936,7 +1000,7 @@ export function buildInteractiveCockpit(spec: AircraftSpec, maxAnisotropy: numbe
       const nowMs = timeSec * 1000;
       if (nowMs - lastScreenRedrawMs > 85) {
         lastScreenRedrawMs = nowMs;
-        drawPfd(state, input, tcas);
+        drawPfd(state, input, tcas, ils);
         drawNd(state, tcas, flightPlan);
       }
     },

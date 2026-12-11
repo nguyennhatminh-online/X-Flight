@@ -21,6 +21,8 @@ const BASE_INPUT: FlightControlsInput = {
   brakes: false,
   parkingBrake: false,
   autopilot: false,
+  autothrottle: false,
+  ilsEnabled: false,
   apTargetHeadingDeg: 110,
   apTargetAltFt: 10000,
   apTargetSpeedKt: 250,
@@ -140,4 +142,133 @@ test('realistic physics separates TAS/IAS/Ground Speed with wind and tracks KM d
   // Distance flown accumulates in KM
   assert.ok(afterTailwind.distanceFlownKm > 0.005);
 });
+
+test('each aircraft reaches its authentic cruise/max speed (A320 ~450kt, Concorde >1050kt Mach 2)', () => {
+  const airport = getAirportByIcao('VVNB');
+  const a320 = getAircraftById('a320');
+  const concorde = getAircraftById('concorde');
+
+  let stA320 = {
+    ...createInitialFlightState(airport, airport.runways[0], a320),
+    onGround: false,
+    y: 9500,
+    altFt: 31000,
+    aglFt: 31000,
+    speedMs: 140,
+    gearDeploy: 0,
+  };
+  let stConc = {
+    ...createInitialFlightState(airport, airport.runways[0], concorde),
+    onGround: false,
+    y: 16000,
+    altFt: 52500,
+    aglFt: 52500,
+    speedMs: 260,
+    gearDeploy: 0,
+  };
+
+  const calm = { ...DEFAULT_WEATHER, windSpeedKt: 0 };
+  for (let i = 0; i < 1600; i++) {
+    stA320 = stepFlightPhysics(
+      stA320,
+      { ...BASE_INPUT, throttle: 1, gearDown: false },
+      a320,
+      calm,
+      0.05,
+    );
+    stConc = stepFlightPhysics(
+      stConc,
+      { ...BASE_INPUT, throttle: 1, gearDown: false },
+      concorde,
+      calm,
+      0.05,
+    );
+  }
+
+  assert.ok(stA320.tasKt > 430, `Expected A320 TAS > 430 kt, got ${stA320.tasKt}`);
+  assert.ok(stConc.tasKt > 1050, `Expected Concorde TAS > 1050 kt, got ${stConc.tasKt}`);
+  assert.ok(stConc.mach > 1.8, `Expected Concorde Mach > 1.8, got ${stConc.mach}`);
+});
+
+test('pulling back while banked sharply turns the aircraft into the bank direction', () => {
+  const airport = getAirportByIcao('VVNB');
+  const a320 = getAircraftById('a320');
+  const start = {
+    ...createInitialFlightState(airport, airport.runways[0], a320),
+    onGround: false,
+    y: 2500,
+    altFt: 8200,
+    aglFt: 8200,
+    headingDeg: 100,
+    rollDeg: 40, // Banked 40 deg right
+    pitchDeg: 0,
+    speedMs: 150,
+    iasKt: 260,
+    gearDeploy: 0,
+  };
+
+  let levelBank = { ...start };
+  let pullBank = { ...start };
+  for (let i = 0; i < 40; i++) {
+    levelBank = stepFlightPhysics(
+      levelBank,
+      { ...BASE_INPUT, throttle: 0.7, gearDown: false, pitchInput: 0 },
+      a320,
+      DEFAULT_WEATHER,
+      0.05,
+    );
+    pullBank = stepFlightPhysics(
+      pullBank,
+      { ...BASE_INPUT, throttle: 0.7, gearDown: false, pitchInput: 0.85 },
+      a320,
+      DEFAULT_WEATHER,
+      0.05,
+    );
+  }
+
+  const levelTurn = levelBank.headingDeg - 100;
+  const pullTurn = pullBank.headingDeg - 100;
+  assert.ok(levelTurn > 2, `Level bank should turn right, got ${levelTurn}`);
+  assert.ok(
+    pullTurn > levelTurn + 12,
+    `Pulling back while banked right must turn significantly faster (${pullTurn}° vs ${levelTurn}°)`,
+  );
+});
+
+test('Autopilot and Autothrottle operate independently', () => {
+  const airport = getAirportByIcao('VVNB');
+  const a320 = getAircraftById('a320');
+  const airborne = {
+    ...createInitialFlightState(airport, airport.runways[0], a320),
+    onGround: false,
+    y: 3000,
+    altFt: 9800,
+    aglFt: 9800,
+    speedMs: 140,
+    iasKt: 240,
+    tasKt: 272,
+    gearDeploy: 0,
+  };
+
+  // AP ON, Autothrottle OFF, manual throttle = 0.2 -> effectiveThrottle stays 0.2!
+  const apOnly = stepFlightPhysics(
+    airborne,
+    { ...BASE_INPUT, autopilot: true, autothrottle: false, throttle: 0.2, apTargetSpeedKt: 420, gearDown: false },
+    a320,
+    DEFAULT_WEATHER,
+    0.05,
+  );
+  assert.equal(apOnly.effectiveThrottle, 0.2);
+
+  // AP OFF, Autothrottle ON, manual throttle = 0.1, target speed 420kt -> A/T boosts throttle!
+  const atOnly = stepFlightPhysics(
+    airborne,
+    { ...BASE_INPUT, autopilot: false, autothrottle: true, throttle: 0.1, apTargetSpeedKt: 420, gearDown: false },
+    a320,
+    DEFAULT_WEATHER,
+    0.05,
+  );
+  assert.ok(atOnly.effectiveThrottle > 0.8, `Expected A/T to boost throttle, got ${atOnly.effectiveThrottle}`);
+});
+
 

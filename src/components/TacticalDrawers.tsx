@@ -82,9 +82,9 @@ export function TacticalDrawers({
   const [glbGearOffsetY, setGlbGearOffsetY] = useState(0.0);
   const [glbStatus, setGlbStatus] = useState<string | null>(null);
 
-  if (!activeDrawer || activeDrawer === 'map') return null;
+  if (!activeDrawer || activeDrawer === 'map' || activeDrawer === 'settings') return null;
 
-  const titles: Record<Exclude<ActiveDrawer, null | 'map'>, string> = {
+  const titles: Record<Exclude<ActiveDrawer, null | 'map' | 'settings'>, string> = {
     atc: 'ATC Radio & Clearances',
     flpn: 'Flight Plan (FLPN) & Live Weather',
     tcas: 'TCAS II & Global Traffic',

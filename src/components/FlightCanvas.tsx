@@ -2,7 +2,7 @@ import { forwardRef, useEffect, useImperativeHandle, useRef } from 'react';
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { AircraftId, AircraftSpec, getAircraftById } from '../data/aircraft';
-import { AirportSpec, RunwaySpec } from '../data/airports';
+import { AirportSpec, getAirportByIcao, RunwaySpec } from '../data/airports';
 import { FlightAudioEngine } from '../sim/audio';
 import {
   AircraftRig,
@@ -21,12 +21,20 @@ import {
   WeatherState,
 } from '../sim/flightPhysics';
 import { evaluateGpws, GpwsAlert } from '../sim/gpws';
-import { FlightPlan, haversineNm, initialBearingDeg, latLonToLocalMeters } from '../sim/navigation';
-import { buildSatelliteWorld } from '../sim/satelliteWorld';
+import {
+  computeLnavGuidance,
+  evaluateIlsAndMarkers,
+  IlsGuidance,
+  LnavGuidance,
+} from '../sim/ilsAndMarkers';
+import { FlightPlan, haversineNm, latLonToLocalMeters } from '../sim/navigation';
+import { buildSatelliteWorld, GraphicsQuality } from '../sim/satelliteWorld';
+import { computeSolarEnvironment, SolarEnvironment } from '../sim/solarTime';
 import { evaluateTcas, TcasAssessment, TrafficContact } from '../sim/tcas';
 
 export type CameraMode = 'cockpit' | 'chase' | 'wing' | 'tower';
 export type GamePhase = 'title' | 'playing' | 'paused' | 'gameover';
+export type TimeScale = 1 | 2 | 5 | 10 | 20;
 
 export interface FlightTrailPoint {
   lat: number;
@@ -46,6 +54,9 @@ export interface HudTelemetrySnapshot {
   controls: FlightControlsInput;
   tcas: TcasAssessment;
   gpws: GpwsAlert;
+  ils: IlsGuidance;
+  lnav: LnavGuidance | null;
+  solar: SolarEnvironment;
   trail: FlightTrailPoint[];
   mouseDeflection: { x: number; y: number };
   hoveredControlLabel: string | null;
@@ -76,11 +87,15 @@ interface FlightCanvasProps {
   flightPlan: FlightPlan | null;
   lnavEnabled: boolean;
   mouseControlEnabled: boolean;
+  timeScale: TimeScale;
+  graphicsQuality: GraphicsQuality;
+  timeOffsetHours: number;
   trafficContacts: TrafficContact[];
   onTelemetry: (snap: HudTelemetrySnapshot) => void;
   onCrashed: (finalState: FlightState) => void;
   onCameraModeCycle: () => void;
   onToggleMouseControl: () => void;
+  onCycleTimeScale: () => void;
   onPauseToggle: () => void;
   onMuteToggle: () => void;
   onHudCollapseToggle: () => void;
@@ -118,10 +133,13 @@ export const FlightCanvas = forwardRef<FlightCanvasHandle, FlightCanvasProps>(fu
     brakes: false,
     parkingBrake: false,
     autopilot: false,
+    autothrottle: false,
+    ilsEnabled: false,
     apTargetHeadingDeg: props.runway.headingDeg,
-    apTargetAltFt: 8000,
-    apTargetSpeedKt: 250,
+    apTargetAltFt: 10000,
+    apTargetSpeedKt: props.aircraft.cruiseSpeedKt,
     apLnavBearingDeg: null,
+    apLnavTargetAltFt: null,
   });
 
   const tcasRef = useRef<TcasAssessment>({
@@ -138,6 +156,23 @@ export const FlightCanvas = forwardRef<FlightCanvasHandle, FlightCanvasProps>(fu
     severity: 'NONE',
   });
   const gpwsHoldUntilMsRef = useRef<number>(0);
+
+  const ilsRef = useRef<IlsGuidance>(
+    evaluateIlsAndMarkers(
+      simStateRef.current.lat,
+      simStateRef.current.lon,
+      simStateRef.current.altFt,
+      simStateRef.current.headingDeg,
+      true,
+      props.airport,
+      props.runway,
+    ),
+  );
+  const lnavRef = useRef<LnavGuidance | null>(null);
+  const solarRef = useRef<SolarEnvironment>(
+    computeSolarEnvironment(Date.now(), props.airport.lat, props.airport.lon, props.timeOffsetHours),
+  );
+  const extraSimTimeMsRef = useRef<number>(0);
 
   const trailRef = useRef<FlightTrailPoint[]>([
     {
@@ -165,6 +200,7 @@ export const FlightCanvas = forwardRef<FlightCanvasHandle, FlightCanvasProps>(fu
     rebuildAircraft?: (spec: AircraftSpec) => void;
     rebuildAirport?: (ap: AirportSpec) => void;
     resetCrash?: () => void;
+    applyGraphicsQuality?: (q: GraphicsQuality) => void;
     loadLocalGlb?: (
       url: string,
       cal: { scale: number; rotationYDeg: number; gearOffsetY: number },
@@ -172,6 +208,11 @@ export const FlightCanvas = forwardRef<FlightCanvasHandle, FlightCanvasProps>(fu
     triggerCrashVisual?: (reason: string) => void;
     isGlbLoaded?: () => boolean;
   }>({});
+
+  // Apply Graphics Quality changes live without remounting WebGL
+  useEffect(() => {
+    rebuildHooksRef.current.applyGraphicsQuality?.(props.graphicsQuality);
+  }, [props.graphicsQuality]);
 
   useImperativeHandle(ref, () => ({
     respawn(airport, runway, aircraft) {
@@ -188,11 +229,30 @@ export const FlightCanvas = forwardRef<FlightCanvasHandle, FlightCanvasProps>(fu
         brakes: false,
         parkingBrake: false,
         autopilot: false,
+        autothrottle: false,
+        ilsEnabled: false,
         apTargetHeadingDeg: runway.headingDeg,
         apTargetAltFt: Math.max(6000, airport.elevationFt + 5000),
+        apTargetSpeedKt: aircraft.cruiseSpeedKt,
       };
       gpwsRef.current = { code: 'NONE', text: '', speech: '', severity: 'NONE' };
       gpwsHoldUntilMsRef.current = 0;
+      extraSimTimeMsRef.current = 0;
+      solarRef.current = computeSolarEnvironment(
+        Date.now(),
+        airport.lat,
+        airport.lon,
+        propsRef.current.timeOffsetHours,
+      );
+      ilsRef.current = evaluateIlsAndMarkers(
+        simStateRef.current.lat,
+        simStateRef.current.lon,
+        simStateRef.current.altFt,
+        simStateRef.current.headingDeg,
+        true,
+        airport,
+        runway,
+      );
       trailRef.current = [
         {
           lat: simStateRef.current.lat,
@@ -211,6 +271,9 @@ export const FlightCanvas = forwardRef<FlightCanvasHandle, FlightCanvasProps>(fu
         controls: { ...controlsRef.current },
         tcas: tcasRef.current,
         gpws: gpwsRef.current,
+        ils: ilsRef.current,
+        lnav: lnavRef.current,
+        solar: solarRef.current,
         trail: [...trailRef.current],
         mouseDeflection: { ...mouseDeflectionRef.current },
         hoveredControlLabel: hoveredLabelRef.current,
@@ -254,6 +317,9 @@ export const FlightCanvas = forwardRef<FlightCanvasHandle, FlightCanvasProps>(fu
         controls: { ...controlsRef.current },
         tcas: tcasRef.current,
         gpws: gpwsRef.current,
+        ils: ilsRef.current,
+        lnav: lnavRef.current,
+        solar: solarRef.current,
         trail: [...trailRef.current],
         mouseDeflection: { ...mouseDeflectionRef.current },
         hoveredControlLabel: hoveredLabelRef.current,
@@ -304,6 +370,12 @@ export const FlightCanvas = forwardRef<FlightCanvasHandle, FlightCanvasProps>(fu
     const skyColorClear = new THREE.Color(0x6fb3e8);
     const skyColorOvercast = new THREE.Color(0x64748b);
     const skyColorStorm = new THREE.Color(0x334155);
+    const skyColorGolden = new THREE.Color(0xd97742);
+    const skyColorNight = new THREE.Color(0x040814);
+    const _targetSkyColor = new THREE.Color();
+    const sunDayCol = new THREE.Color(0xfff4d6);
+    const sunGoldenCol = new THREE.Color(0xff944d);
+    const moonCol = new THREE.Color(0x8bb4e8);
     scene.background = skyColorClear.clone();
     scene.fog = new THREE.FogExp2(0x7cbbe8, 0.000055);
 
@@ -417,6 +489,40 @@ export const FlightCanvas = forwardRef<FlightCanvasHandle, FlightCanvasProps>(fu
       propsRef.current.onCrashed({ ...simStateRef.current });
     };
 
+    const applyGraphicsQuality = (quality: GraphicsQuality) => {
+      const dpr = window.devicePixelRatio || 1;
+      if (isSoftwareGl) {
+        renderer.setPixelRatio(quality === 'low' ? 0.75 : 1);
+        renderer.shadowMap.enabled = false;
+        sunLight.castShadow = false;
+      } else {
+        const pxRatio =
+          quality === 'low'
+            ? 0.75
+            : quality === 'medium'
+              ? 1
+              : quality === 'high'
+                ? Math.min(dpr, 1.5)
+                : Math.min(dpr, 2);
+        renderer.setPixelRatio(pxRatio);
+        const shadowsOn = quality === 'high' || quality === 'ultra';
+        renderer.shadowMap.enabled = shadowsOn;
+        sunLight.castShadow = shadowsOn;
+      }
+      camera.far =
+        quality === 'low'
+          ? 35000
+          : quality === 'medium'
+            ? 55000
+            : quality === 'high'
+              ? 85000
+              : 120000;
+      camera.updateProjectionMatrix();
+      worldRig.setGraphicsQuality(quality);
+    };
+
+    applyGraphicsQuality(propsRef.current.graphicsQuality);
+
     rebuildHooksRef.current = {
       rebuildAircraft: (spec) => {
         mountAircraftAndCockpit(spec);
@@ -430,6 +536,7 @@ export const FlightCanvas = forwardRef<FlightCanvasHandle, FlightCanvasProps>(fu
         cameraTrauma = 0;
         if (activeAircraftRig) activeAircraftRig.root.visible = true;
       },
+      applyGraphicsQuality,
       loadLocalGlb: async (url, cal) => {
         if (!activeAircraftRig) return false;
         const ok = await loadCustomGlbIntoRig(activeAircraftRig, propsRef.current.aircraft, url, cal);
@@ -472,6 +579,10 @@ export const FlightCanvas = forwardRef<FlightCanvasHandle, FlightCanvasProps>(fu
             return;
           case 'KeyY':
             propsRef.current.onToggleMouseControl();
+            audio.playSwitchClick();
+            return;
+          case 'KeyT':
+            propsRef.current.onCycleTimeScale();
             audio.playSwitchClick();
             return;
           case 'KeyG':
@@ -742,32 +853,82 @@ export const FlightCanvas = forwardRef<FlightCanvasHandle, FlightCanvasProps>(fu
 
       const {
         phase,
+        airport,
+        runway,
         aircraft,
         cameraMode,
         weather,
         flightPlan,
         lnavEnabled,
+        timeScale,
+        timeOffsetHours,
         trafficContacts,
         onTelemetry,
         onSendMultiplayerState,
         onWaypointAdvance,
       } = propsRef.current;
 
-      // Apply weather sky & visibility fog
-      const targetSky =
+      // Advance timelapse simulation clock offset so 2x..20x smoothly cycles day/night too
+      if (phase === 'playing' && timeScale > 1) {
+        extraSimTimeMsRef.current += rawDt * (timeScale - 1) * 1000;
+      }
+
+      // Compute Real-Time Solar Day/Night Lighting from Timestamp + Current Timezone/Longitude
+      const solar = computeSolarEnvironment(
+        Date.now() + extraSimTimeMsRef.current,
+        simStateRef.current.lat,
+        simStateRef.current.lon,
+        timeOffsetHours,
+      );
+      solarRef.current = solar;
+
+      // Apply Weather + Astronomical Solar Day/Night Sky, Fog, and Sun/Moon Lighting
+      const weatherSky =
         weather.condition === 'STORM'
           ? skyColorStorm
           : weather.condition === 'OVERCAST' || weather.condition === 'RAIN'
             ? skyColorOvercast
             : skyColorClear;
-      (scene.background as THREE.Color).lerp(targetSky, 0.05);
+      _targetSkyColor.copy(skyColorNight).lerp(weatherSky, solar.dayFactor);
+      if (solar.twilightFactor > 0.08 && weather.condition !== 'STORM') {
+        _targetSkyColor.lerp(skyColorGolden, solar.twilightFactor * 0.42);
+      }
+      const skyLerp = Math.min(1, rawDt * 6.5);
+      (scene.background as THREE.Color).lerp(_targetSkyColor, skyLerp);
       const fog = scene.fog as THREE.FogExp2;
       fog.color.copy(scene.background as THREE.Color);
       const targetFogDensity =
-        weather.visibilityM < 3000 ? 0.00028 : weather.visibilityM < 6000 ? 0.00014 : 0.000048;
-      fog.density = THREE.MathUtils.lerp(fog.density, targetFogDensity, 0.05);
+        weather.visibilityM < 3000 ? 0.00024 : weather.visibilityM < 6000 ? 0.00012 : 0.000038;
+      fog.density = THREE.MathUtils.lerp(fog.density, targetFogDensity, Math.min(1, rawDt * 3));
 
-      // Update physics only while playing
+      // Update IBL Environment + Sun/Moon Lighting Rig dynamically for genuine Night vs Day contrast
+      scene.environmentIntensity = 0.07 + solar.dayFactor * 0.93;
+      hemiLight.intensity = 0.07 + solar.dayFactor * 0.85;
+      sunLight.intensity = solar.dayFactor > 0.05 ? 0.28 + solar.dayFactor * 2.0 : 0.16;
+      if (solar.dayFactor <= 0.05) {
+        sunLight.color.copy(moonCol);
+      } else if (solar.twilightFactor > 0.2) {
+        sunLight.color.copy(sunDayCol).lerp(sunGoldenCol, solar.twilightFactor * 0.75);
+      } else {
+        sunLight.color.copy(sunDayCol);
+      }
+      renderer.toneMappingExposure = 0.72 + solar.dayFactor * 0.36;
+
+      // Helper to determine active ILS target airport & runway (arrival airport when approaching, else current airport)
+      const getIlsTarget = (): { ap: AirportSpec; rwy: RunwaySpec } => {
+        if (flightPlan) {
+          const arrAp = getAirportByIcao(flightPlan.arrivalIcao);
+          const distArr = haversineNm(simStateRef.current.lat, simStateRef.current.lon, arrAp.lat, arrAp.lon);
+          const distDep = haversineNm(simStateRef.current.lat, simStateRef.current.lon, airport.lat, airport.lon);
+          if (distArr < 35 || distArr < distDep) {
+            const arrRwy = arrAp.runways.find((r) => r.id === flightPlan.arrivalRunway) ?? arrAp.runways[0];
+            return { ap: arrAp, rwy: arrRwy };
+          }
+        }
+        return { ap: airport, rwy: runway };
+      };
+
+      // Update physics only while playing — with fixed-dt sub-stepping for 1x/2x/5x/10x/20x timelapse!
       if (phase === 'playing') {
         const ctrl = controlsRef.current;
 
@@ -796,7 +957,6 @@ export const FlightCanvas = forwardRef<FlightCanvasHandle, FlightCanvasProps>(fu
           ctrl.pitchInput = keyPitch;
           ctrl.rollInput = keyRoll;
         } else if (mouseActive) {
-          // Pulling mouse down (+y) pitches nose up (+pitchInput); moving right (+x) rolls right
           ctrl.pitchInput = mouseDeflectionRef.current.y;
           ctrl.rollInput = mouseDeflectionRef.current.x;
         } else {
@@ -815,83 +975,126 @@ export const FlightCanvas = forwardRef<FlightCanvasHandle, FlightCanvasProps>(fu
           ctrl.throttle = Math.max(0, ctrl.throttle - rawDt * 0.45);
         }
 
-        // LNAV Flight Plan Bearing & Auto-Waypoint Progression
-        if (flightPlan && flightPlan.waypoints[flightPlan.activeWaypointIndex]) {
-          const wp = flightPlan.waypoints[flightPlan.activeWaypointIndex];
-          const distNm = haversineNm(simStateRef.current.lat, simStateRef.current.lon, wp.lat, wp.lon);
-          if (distNm < 2.2 && flightPlan.activeWaypointIndex < flightPlan.waypoints.length - 1) {
-            onWaypointAdvance(flightPlan.activeWaypointIndex + 1);
+        // Fixed-dt sub-stepping so 2x, 5x, 10x, 20x timelapse stays 100% aerodynamically stable!
+        const totalSimDt = rawDt * timeScale;
+        const subSteps = Math.min(24, Math.max(1, Math.ceil(totalSimDt / 0.04)));
+        const stepDt = totalSimDt / subSteps;
+        let wpAdvancedThisTick = false;
+
+        for (let s = 0; s < subSteps; s++) {
+          if (simStateRef.current.crashed) break;
+
+          // Precision LNAV Cross-Track Error + Wind-Crab Guidance
+          const lnavGuid = computeLnavGuidance(
+            simStateRef.current.lat,
+            simStateRef.current.lon,
+            simStateRef.current.groundSpeedKt,
+            simStateRef.current.tasKt,
+            weather.windDirDeg,
+            weather.windSpeedKt,
+            flightPlan,
+          );
+          lnavRef.current = lnavGuid;
+
+          if (lnavGuid && flightPlan) {
+            if (lnavGuid.shouldAdvance && !wpAdvancedThisTick) {
+              wpAdvancedThisTick = true;
+              onWaypointAdvance(flightPlan.activeWaypointIndex + 1);
+            }
+            ctrl.apLnavBearingDeg = lnavEnabled ? lnavGuid.commandedHeadingDeg : null;
+            ctrl.apLnavTargetAltFt = lnavEnabled ? lnavGuid.targetAltFt : null;
+          } else {
+            ctrl.apLnavBearingDeg = null;
+            ctrl.apLnavTargetAltFt = null;
           }
-          ctrl.apLnavBearingDeg = lnavEnabled
-            ? initialBearingDeg(simStateRef.current.lat, simStateRef.current.lon, wp.lat, wp.lon)
-            : null;
-        } else {
-          ctrl.apLnavBearingDeg = null;
-        }
 
-        const prevCrashed = simStateRef.current.crashed;
-        simStateRef.current = stepFlightPhysics(simStateRef.current, ctrl, aircraft, weather, rawDt);
+          // Live ILS Localizer, 3° Glideslope & OM/MM/IM Marker Beacons
+          const ilsTarget = getIlsTarget();
+          const ilsGuid = evaluateIlsAndMarkers(
+            simStateRef.current.lat,
+            simStateRef.current.lon,
+            simStateRef.current.altFt,
+            simStateRef.current.headingDeg,
+            simStateRef.current.onGround,
+            ilsTarget.ap,
+            ilsTarget.rwy,
+          );
+          ilsRef.current = ilsGuid;
+          ctrl.ilsCourseDeg = ilsGuid.courseDeg;
+          ctrl.ilsLocDots = ilsGuid.locDots;
+          ctrl.ilsGsDots = ilsGuid.gsDots;
+          ctrl.ilsTargetAltFt = ilsGuid.targetGsAltFt;
+          ctrl.ilsLocCaptured = ilsGuid.locCaptured;
+          ctrl.ilsGsCaptured = ilsGuid.gsCaptured;
 
-        // Append satellite map flight path trace breadcrumb whenever moved >= 80 meters
-        const movedSinceTrailM = Math.hypot(
-          simStateRef.current.x - lastTrailPosRef.current.x,
-          simStateRef.current.z - lastTrailPosRef.current.z,
-        );
-        if (movedSinceTrailM >= 80) {
-          lastTrailPosRef.current = { x: simStateRef.current.x, z: simStateRef.current.z };
-          trailRef.current.push({
-            lat: simStateRef.current.lat,
-            lon: simStateRef.current.lon,
-            altFt: simStateRef.current.altFt,
+          const prevCrashed = simStateRef.current.crashed;
+          simStateRef.current = stepFlightPhysics(simStateRef.current, ctrl, aircraft, weather, stepDt);
+
+          // Append satellite map flight path trace breadcrumb whenever moved >= 80 meters
+          const movedSinceTrailM = Math.hypot(
+            simStateRef.current.x - lastTrailPosRef.current.x,
+            simStateRef.current.z - lastTrailPosRef.current.z,
+          );
+          if (movedSinceTrailM >= 80) {
+            lastTrailPosRef.current = { x: simStateRef.current.x, z: simStateRef.current.z };
+            trailRef.current.push({
+              lat: simStateRef.current.lat,
+              lon: simStateRef.current.lon,
+              altFt: simStateRef.current.altFt,
+            });
+            if (trailRef.current.length > 1500) {
+              trailRef.current.shift();
+            }
+          }
+
+          if (!prevCrashed && simStateRef.current.crashed) {
+            if (activeAircraftRig) activeAircraftRig.root.visible = false;
+            if (activeCockpitRig) activeCockpitRig.root.visible = false;
+            _vec3A.set(simStateRef.current.x, simStateRef.current.y, simStateRef.current.z);
+            crashCtrl.trigger(_vec3A, simStateRef.current.headingDeg, simStateRef.current.speedMs, aircraft);
+            cameraTrauma = 1.0;
+            audio.playCrashExplosion();
+            propsRef.current.onCrashed({ ...simStateRef.current });
+            break;
+          }
+
+          // Evaluate GPWS on each sub-step so altitude callouts (500, 200, 50..) never skip at high timelapse
+          const liveGpws = evaluateGpws({
+            aglFt: simStateRef.current.aglFt,
+            prevAglFt: simStateRef.current.prevAglFt,
+            vsFpm: simStateRef.current.vsFpm,
+            iasKt: simStateRef.current.iasKt,
+            pitchDeg: simStateRef.current.pitchDeg,
+            rollDeg: simStateRef.current.rollDeg,
+            gearDown: ctrl.gearDown,
+            flaps: ctrl.flaps,
+            throttle: simStateRef.current.effectiveThrottle,
+            onGround: simStateRef.current.onGround,
+            crashed: simStateRef.current.crashed,
+            isAirbus: aircraft.manufacturer === 'Airbus',
           });
-          if (trailRef.current.length > 1500) {
-            trailRef.current.shift();
+          if (liveGpws.severity !== 'NONE') {
+            gpwsRef.current = liveGpws;
+            gpwsHoldUntilMsRef.current = nowMs + (liveGpws.severity === 'CALLOUT' ? 1850 : 600);
+            audio.playGpwsAlert(liveGpws.code, liveGpws.speech, liveGpws.severity);
+          } else if (nowMs > gpwsHoldUntilMsRef.current && s === subSteps - 1) {
+            gpwsRef.current = liveGpws;
           }
         }
 
-        if (!prevCrashed && simStateRef.current.crashed) {
-          // Ground / hard landing crash detected by physics
-          if (activeAircraftRig) activeAircraftRig.root.visible = false;
-          if (activeCockpitRig) activeCockpitRig.root.visible = false;
-          _vec3A.set(simStateRef.current.x, simStateRef.current.y, simStateRef.current.z);
-          crashCtrl.trigger(_vec3A, simStateRef.current.headingDeg, simStateRef.current.speedMs, aircraft);
-          cameraTrauma = 1.0;
-          audio.playCrashExplosion();
-          propsRef.current.onCrashed({ ...simStateRef.current });
+        // Play Marker Beacon Morse audio when over OM / MM / IM
+        if (!simStateRef.current.crashed && ilsRef.current.markerBeacon) {
+          audio.playMarkerBeacon(ilsRef.current.markerBeacon);
         }
 
-        // Evaluate GPWS / EGPWS Safety Modes & Radio Altimeter Callouts
-        const liveGpws = evaluateGpws({
-          aglFt: simStateRef.current.aglFt,
-          prevAglFt: simStateRef.current.prevAglFt,
-          vsFpm: simStateRef.current.vsFpm,
-          iasKt: simStateRef.current.iasKt,
-          pitchDeg: simStateRef.current.pitchDeg,
-          rollDeg: simStateRef.current.rollDeg,
-          gearDown: ctrl.gearDown,
-          flaps: ctrl.flaps,
-          throttle: ctrl.throttle,
-          onGround: simStateRef.current.onGround,
-          crashed: simStateRef.current.crashed,
-          isAirbus: aircraft.manufacturer === 'Airbus',
-        });
-
-        if (liveGpws.severity !== 'NONE') {
-          gpwsRef.current = liveGpws;
-          gpwsHoldUntilMsRef.current = nowMs + (liveGpws.severity === 'CALLOUT' ? 1850 : 600);
-          audio.playGpwsAlert(liveGpws.code, liveGpws.speech, liveGpws.severity);
-        } else if (nowMs > gpwsHoldUntilMsRef.current) {
-          gpwsRef.current = liveGpws;
-        }
-
-        // Evaluate TCAS II & Mid-air Collision against live traffic
+        // Evaluate TCAS II against live traffic
         const tcas = evaluateTcas(
           {
             lat: simStateRef.current.lat,
             lon: simStateRef.current.lon,
             altFt: simStateRef.current.altFt,
             headingDeg: simStateRef.current.headingDeg,
-            speedKt: simStateRef.current.iasKt,
+            speedKt: simStateRef.current.tasKt,
             vsFpm: simStateRef.current.vsFpm,
             onGround: simStateRef.current.onGround,
           },
@@ -924,10 +1127,8 @@ export const FlightCanvas = forwardRef<FlightCanvasHandle, FlightCanvasProps>(fu
       if (activeAircraftRig) {
         activeAircraftRig.setGearDeploy(st.gearDeploy);
         activeAircraftRig.setStrobePhase(nowMs / 1000);
-        // Hide exterior mesh inside Cockpit View so hull never clips into the windshield
         activeAircraftRig.root.visible = !st.crashed && (phase === 'title' || cameraMode !== 'cockpit');
-        // Keep contact shadow clearly above runway surface without Z-fighting
-        const shadowOpacity = Math.max(0, 0.48 * (1 - st.aglFt / 180));
+        const shadowOpacity = Math.max(0, 0.48 * solar.dayFactor * (1 - st.aglFt / 180));
         activeAircraftRig.contactShadow.visible = shadowOpacity > 0.02;
         (activeAircraftRig.contactShadow.material as THREE.MeshBasicMaterial).opacity = shadowOpacity;
         activeAircraftRig.contactShadow.position.y = -st.y + 0.06;
@@ -936,16 +1137,40 @@ export const FlightCanvas = forwardRef<FlightCanvasHandle, FlightCanvasProps>(fu
       if (activeCockpitRig) {
         activeCockpitRig.root.visible = !st.crashed && phase !== 'title' && cameraMode === 'cockpit';
         if (activeCockpitRig.root.visible) {
-          activeCockpitRig.update(st, controlsRef.current, tcasRef.current, flightPlan, nowMs / 1000);
+          activeCockpitRig.update(
+            st,
+            controlsRef.current,
+            tcasRef.current,
+            ilsRef.current,
+            flightPlan,
+            solar.lightsOn,
+            nowMs / 1000,
+          );
         }
       }
 
-      // Sync Sun shadow target to aircraft so shadows stay razor sharp everywhere
-      sunLight.position.set(st.x + 180, st.y + 280, st.z + 130);
+      // Position Sun/Moon Directional Light along astronomical sun direction (above horizon for shadow safety)
+      const sunElevY = solar.dayFactor > 0.05 ? Math.max(0.22, solar.sunDir.y) : 0.48;
+      sunLight.position.set(
+        st.x + solar.sunDir.x * 320,
+        st.y + sunElevY * 320,
+        st.z + solar.sunDir.z * 320,
+      );
       sunLight.target.position.set(st.x, st.y, st.z);
 
-      // Update Satellite Tiles, Clouds, Rain
-      worldRig.update(st.lat, st.lon, st.originLat, st.originLon, st.aglFt, weather, rawDt);
+      // Update Satellite Tiles, ALL Nearby Global Airports, Starfield, Clouds, Rain
+      const priorityIcaos = flightPlan ? [airport.icao, flightPlan.arrivalIcao] : [airport.icao];
+      worldRig.update(
+        st.lat,
+        st.lon,
+        st.originLat,
+        st.originLon,
+        st.aglFt,
+        weather,
+        solar,
+        rawDt * Math.min(4, timeScale),
+        priorityIcaos,
+      );
 
       // Update Live Multiplayer & AI Traffic 3D Meshes + Mid-Air Collision Check
       const activeTrafficIds = new Set<string>();
@@ -1076,6 +1301,9 @@ export const FlightCanvas = forwardRef<FlightCanvasHandle, FlightCanvasProps>(fu
           controls: { ...controlsRef.current },
           tcas: tcasRef.current,
           gpws: gpwsRef.current,
+          ils: ilsRef.current,
+          lnav: lnavRef.current,
+          solar: solarRef.current,
           trail: trailRef.current,
           mouseDeflection: { ...mouseDeflectionRef.current },
           hoveredControlLabel: hoveredLabelRef.current,
