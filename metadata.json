@@ -1,0 +1,6 @@
+{
+  "name": "AeroGlobal 3D Flight Simulator",
+  "description": "Global multiplayer 3D web flight simulator with interactive 3D cockpit, 11 aircraft, custom GLB support, 2026 airport runways, live online weather, ATC, flight planning, TCAS, and crash physics.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

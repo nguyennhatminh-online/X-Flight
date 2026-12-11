@@ -1,0 +1,17 @@
+{
+  "version": "2026.1",
+  "instructions": "Drop your custom .glb aircraft models into public/models/aircraft/ and set 'file' to the filename (e.g. 'a320.glb'). The simulator automatically computes the bounding box and shifts the model so the lowest landing gear wheels rest at exact y = 0.00m on the runway. Fine-tune vertical wheel contact with gearOffsetY if needed.",
+  "models": {
+    "a320": { "file": null, "scale": 1.0, "rotationYDeg": 0, "gearOffsetY": 0.0 },
+    "a321": { "file": null, "scale": 1.0, "rotationYDeg": 0, "gearOffsetY": 0.0 },
+    "b737": { "file": null, "scale": 1.0, "rotationYDeg": 0, "gearOffsetY": 0.0 },
+    "concorde": { "file": null, "scale": 1.0, "rotationYDeg": 0, "gearOffsetY": 0.0 },
+    "b747": { "file": null, "scale": 1.0, "rotationYDeg": 0, "gearOffsetY": 0.0 },
+    "b767": { "file": null, "scale": 1.0, "rotationYDeg": 0, "gearOffsetY": 0.0 },
+    "b777": { "file": null, "scale": 1.0, "rotationYDeg": 0, "gearOffsetY": 0.0 },
+    "b787": { "file": null, "scale": 1.0, "rotationYDeg": 0, "gearOffsetY": 0.0 },
+    "a330": { "file": null, "scale": 1.0, "rotationYDeg": 0, "gearOffsetY": 0.0 },
+    "a340": { "file": null, "scale": 1.0, "rotationYDeg": 0, "gearOffsetY": 0.0 },
+    "a380": { "file": null, "scale": 1.0, "rotationYDeg": 0, "gearOffsetY": 0.0 }
+  }
+}
