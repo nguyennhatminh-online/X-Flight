@@ -1,7 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { getAirportByIcao } from '../data/airports';
-import { computeLnavGuidance, evaluateIlsAndMarkers } from './ilsAndMarkers';
+import { getAircraftById, getApproachSpeedKt } from '../data/aircraft';
+import { getAirportByIcao, RunwaySpec } from '../data/airports';
+import {
+  createApproachFlightState,
+  DEFAULT_WEATHER,
+  FlightControlsInput,
+  stepFlightPhysics,
+} from './flightPhysics';
+import {
+  computeLnavGuidance,
+  evaluateAutolandCapability,
+  evaluateIlsAndMarkers,
+  evaluatePapiLights,
+} from './ilsAndMarkers';
 import { buildFlightPlan, destinationPoint, normalizeHeading } from './navigation';
 import { computeSolarEnvironment } from './solarTime';
 
@@ -54,9 +66,7 @@ test('ILS detects OM, MM, IM marker beacons along extended runway centerline and
   const rwy = vvnb.runways[0]; // 11R, heading 110
   const approachBearing = normalizeHeading(rwy.headingDeg + 180); // 290 (out along approach)
 
-  // Compute position 4.0 NM out on approach centerline (Outer Marker)
   const omPos = destinationPoint(vvnb.lat, vvnb.lon, approachBearing, 4.9);
-  // Test exact threshold-referenced positions by stepping along approach until OM, MM, IM trigger
   let sawOM = false;
   let sawMM = false;
   let sawIM = false;
@@ -77,3 +87,153 @@ test('ILS detects OM, MM, IM marker beacons along extended runway centerline and
   assert.equal(sample.locCaptured, true);
   assert.ok(Math.abs(sample.locDots) < 1.0);
 });
+
+test('Optical PAPI-4 displays authentic ICAO Red/White lamps across all 5 glidepath bands', () => {
+  assert.deepEqual(evaluatePapiLights(3.8).lamps, ['WHITE', 'WHITE', 'WHITE', 'WHITE']);
+  assert.deepEqual(evaluatePapiLights(3.3).lamps, ['WHITE', 'WHITE', 'WHITE', 'RED']);
+  assert.deepEqual(evaluatePapiLights(3.0).lamps, ['WHITE', 'WHITE', 'RED', 'RED']);
+  assert.deepEqual(evaluatePapiLights(2.65).lamps, ['WHITE', 'RED', 'RED', 'RED']);
+  assert.deepEqual(evaluatePapiLights(2.1).lamps, ['RED', 'RED', 'RED', 'RED']);
+  assert.equal(evaluatePapiLights(3.0).advisory, 'ON GLIDESLOPE');
+});
+
+test('CAT III Autoland capability validates both aircraft avionics and runway ILS category', () => {
+  const vvnb = getAirportByIcao('VVNB');
+  const cat3Rwy = vvnb.runways[0]; // 11R 3800m CONCRETE
+  const grassRwy: RunwaySpec = { ...cat3Rwy, id: '09', surface: 'GRASS', lengthM: 1100 };
+  const cat1Rwy: RunwaySpec = { ...cat3Rwy, id: '09', surface: 'ASPHALT', lengthM: 1800 };
+
+  assert.equal(evaluateAutolandCapability(getAircraftById('a320'), cat3Rwy).supported, true);
+  assert.equal(evaluateAutolandCapability(getAircraftById('b747'), cat3Rwy).supported, true);
+  assert.equal(evaluateAutolandCapability(getAircraftById('concorde'), cat3Rwy).supported, true);
+
+  assert.equal(evaluateAutolandCapability(getAircraftById('c172'), cat3Rwy).supported, false);
+  assert.equal(evaluateAutolandCapability(getAircraftById('f16'), cat3Rwy).supported, false);
+  assert.equal(evaluateAutolandCapability(getAircraftById('atr72'), cat3Rwy).supported, false);
+
+  assert.equal(evaluateAutolandCapability(getAircraftById('a320'), cat1Rwy).supported, false);
+  assert.equal(evaluateAutolandCapability(getAircraftById('a320'), grassRwy).supported, false);
+});
+
+test('10 NM Approach spawn + full CAT III ILS Autoland flies OM -> MM -> IM -> FLARE -> safe touchdown & ROLLOUT stop', () => {
+  const vvnb = getAirportByIcao('VVNB');
+  const rwy = vvnb.runways[0]; // 11R CONCRETE 3800m
+  const a320 = getAircraftById('a320');
+  const vApp = getApproachSpeedKt(a320);
+
+  let state = createApproachFlightState(vvnb, rwy, a320, 10);
+  const initialIls = evaluateIlsAndMarkers(
+    state.lat,
+    state.lon,
+    state.altFt,
+    state.headingDeg,
+    state.onGround,
+    vvnb,
+    rwy,
+    a320,
+    true,
+    true,
+    state.groundSpeedKt,
+  );
+  assert.ok(Math.abs(initialIls.dmeNm - 10.0) < 0.15, `Expected 10 NM DME spawn, got ${initialIls.dmeNm}`);
+  assert.equal(initialIls.locCaptured, true);
+  assert.equal(initialIls.gsCaptured, true);
+  assert.deepEqual(initialIls.papi.lamps, ['WHITE', 'WHITE', 'RED', 'RED']);
+  assert.equal(initialIls.autolandPhase, 'LAND_ARMED');
+
+  const controls: FlightControlsInput = {
+    pitchInput: 0,
+    rollInput: 0,
+    yawInput: 0,
+    throttle: 0.42,
+    flaps: 2,
+    gearDown: false,
+    speedbrake: false,
+    brakes: false,
+    parkingBrake: false,
+    autopilot: true,
+    autothrottle: true,
+    ilsEnabled: true,
+    apTargetHeadingDeg: rwy.headingDeg,
+    apTargetAltFt: Math.round(state.altFt),
+    apTargetSpeedKt: vApp + 12,
+  };
+
+  // Test with realistic 12 kt crosswind!
+  const crosswindWeather = { ...DEFAULT_WEATHER, windDirDeg: normalizeHeading(rwy.headingDeg + 75), windSpeedKt: 12 };
+
+  let sawOM = false;
+  let sawMM = false;
+  let sawIM = false;
+  let sawLand3 = false;
+  let sawFlare = false;
+  let sawRollout = false;
+  let sawComplete = false;
+  let touchdownCrossTrackM = 999;
+  let touchedDown = false;
+
+  // Step up to 340 seconds of simulated flight at 25 Hz (dt = 0.04s)
+  for (let i = 0; i < 8500; i++) {
+    const ils = evaluateIlsAndMarkers(
+      state.lat,
+      state.lon,
+      state.altFt,
+      state.headingDeg,
+      state.onGround,
+      vvnb,
+      rwy,
+      a320,
+      controls.ilsEnabled,
+      controls.autopilot,
+      state.groundSpeedKt,
+    );
+
+    if (ils.markerBeacon === 'OM') sawOM = true;
+    if (ils.markerBeacon === 'MM') sawMM = true;
+    if (ils.markerBeacon === 'IM') sawIM = true;
+    if (ils.autolandPhase === 'LAND_3') sawLand3 = true;
+    if (ils.autolandPhase === 'FLARE') sawFlare = true;
+    if (ils.autolandPhase === 'ROLLOUT') sawRollout = true;
+    if (ils.autolandPhase === 'COMPLETE') {
+      sawComplete = true;
+      break;
+    }
+
+    controls.ilsCourseDeg = ils.courseDeg;
+    controls.ilsLocDots = ils.locDots;
+    controls.ilsGsDots = ils.gsDots;
+    controls.ilsTargetAltFt = ils.targetGsAltFt;
+    controls.ilsLocCaptured = ils.locCaptured;
+    controls.ilsGsCaptured = ils.gsCaptured;
+    controls.ilsCrossTrackM = ils.crossTrackM;
+    controls.ilsApproachDistNm = ils.approachDistNm;
+    controls.ilsAutolandSupported = ils.autolandSupported;
+    controls.ilsAutolandPhase = ils.autolandPhase;
+
+    if (!state.onGround && ils.autolandSupported) {
+      if (ils.approachDistNm <= 5.6) controls.gearDown = true;
+      if (ils.approachDistNm <= 4.2) controls.flaps = 3;
+      controls.apTargetSpeedKt =
+        ils.approachDistNm > 6.2 ? vApp + 12 : ils.approachDistNm > 4.0 ? vApp + 6 : vApp;
+    }
+
+    const wasAirborne = !state.onGround;
+    state = stepFlightPhysics(state, controls, a320, crosswindWeather, 0.04);
+    if (wasAirborne && state.onGround) {
+      touchedDown = true;
+      touchdownCrossTrackM = Math.abs(ils.crossTrackM);
+    }
+    assert.equal(state.crashed, false, `Autoland crashed unexpectedly: ${state.crashReason}`);
+  }
+
+  assert.equal(sawOM, true, 'Expected Outer Marker on 10 NM approach');
+  assert.equal(sawMM, true, 'Expected Middle Marker on 10 NM approach');
+  assert.equal(sawIM, true, 'Expected Inner Marker on 10 NM approach');
+  assert.equal(sawLand3, true, 'Expected CAT III LAND 3 phase');
+  assert.equal(sawFlare, true, 'Expected CAT III FLARE phase');
+  assert.equal(touchedDown, true, 'Expected smooth Autoland touchdown on runway');
+  assert.ok(touchdownCrossTrackM < 18, `Expected touchdown within 18m of centerline, got ${touchdownCrossTrackM}m`);
+  assert.equal(sawRollout, true, 'Expected CAT III ROLLOUT braking phase');
+  assert.equal(sawComplete, true, 'Expected Autoland rollout to slow cleanly to complete stop');
+});
+

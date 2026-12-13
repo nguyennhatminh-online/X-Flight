@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { AircraftId, getAircraftById } from './data/aircraft';
-import { getAirportByIcao } from './data/airports';
+import { AircraftId, hasAircraftFlightEngineer } from './data/aircraft';
+import { getDefaultVariantId, resolveAircraftWithVariant } from './data/aircraftVariants';
+import { AirportSpec, getAirportByIcao, registerDynamicAirport, resolveRunwayEnd } from './data/airports';
 import {
   CameraMode,
   FlightCanvas,
@@ -18,19 +19,31 @@ import { TitleDispatchScreen } from './components/TitleDispatchScreen';
 import { TouchJoystick } from './components/TouchJoystick';
 import { AtcMessage, AtcRequestType, formatUtcTime, generateAtcExchange } from './sim/atc';
 import {
+  createDefaultAircraftLights,
   createInitialFlightState,
   DEFAULT_WEATHER,
   FlightControlsInput,
   FlightState,
+  SpawnMode,
   WeatherState,
 } from './sim/flightPhysics';
+import { evaluateIlsAndMarkers } from './sim/ilsAndMarkers';
 import { MultiplayerClient } from './sim/multiplayerClient';
-import { buildFlightPlan, FlightPlan } from './sim/navigation';
+import { buildFlightPlan, FlightPlan, haversineNm } from './sim/navigation';
 import { GraphicsQuality } from './sim/satelliteWorld';
 import { computeSolarEnvironment } from './sim/solarTime';
 import { TrafficContact } from './sim/tcas';
+import { evaluateConflictZoneThreat } from './sim/conflictZones';
+import { WaterDistressPing } from './sim/waterRescue';
+import {
+  appendPersistedWreckageSite,
+  capWreckageSites,
+  loadPersistedWreckage,
+  PersistedWreckageSite,
+  savePersistedWreckageSites,
+  UnitSystem,
+} from './sim/aircraftSystems';
 
-const CAMERA_ORDER: CameraMode[] = ['cockpit', 'chase', 'wing', 'tower'];
 const TIME_SCALE_ORDER: TimeScale[] = [1, 2, 5, 10, 20];
 
 export default function App() {
@@ -43,12 +56,22 @@ export default function App() {
   const [airportIcao, setAirportIcao] = useState('VVNB');
   const [runwayId, setRunwayId] = useState('11R');
   const [aircraftId, setAircraftId] = useState<AircraftId>('a320');
+  const [variantId, setVariantId] = useState<string>(() => getDefaultVariantId('a320'));
+  const [spawnMode, setSpawnMode] = useState<SpawnMode>('runway');
   const [cameraMode, setCameraMode] = useState<CameraMode>('cockpit');
   const [muted, setMuted] = useState(false);
   const [hudCollapsed, setHudCollapsed] = useState(false);
   const [mouseControlEnabled, setMouseControlEnabled] = useState(false);
   const [timeScale, setTimeScale] = useState<TimeScale>(1);
   const [graphicsQuality, setGraphicsQuality] = useState<GraphicsQuality>('high');
+  const [unitSystem, setUnitSystem] = useState<UnitSystem>(() => {
+    if (typeof window === 'undefined') return 'standard';
+    const saved = window.localStorage.getItem('aeroglobal_unit_system');
+    return saved === 'metric' ? 'metric' : 'standard';
+  });
+  const [persistedWreckage, setPersistedWreckage] = useState<PersistedWreckageSite[]>(() =>
+    loadPersistedWreckage(),
+  );
   const [timeOffsetHours, setTimeOffsetHours] = useState<number>(0);
   const [touchJoystickEnabled, setTouchJoystickEnabled] = useState(() => {
     if (typeof window === 'undefined') return false;
@@ -60,8 +83,8 @@ export default function App() {
   const [activeDrawer, setActiveDrawer] = useState<ActiveDrawer>(null);
 
   const airport = getAirportByIcao(airportIcao);
-  const runway = airport.runways.find((r) => r.id === runwayId) ?? airport.runways[0];
-  const aircraft = getAircraftById(aircraftId);
+  const runway = resolveRunwayEnd(airport, runwayId);
+  const aircraft = resolveAircraftWithVariant(aircraftId, variantId);
 
   const [weather, setWeather] = useState<WeatherState>(DEFAULT_WEATHER);
   const [weatherLoading, setWeatherLoading] = useState(false);
@@ -71,11 +94,17 @@ export default function App() {
   const [lnavEnabled, setLnavEnabled] = useState(true);
   const [atcLog, setAtcLog] = useState<AtcMessage[]>([]);
 
-  // Live Multiplayer State
+  // Live Multiplayer State (Zero AI — Online Pilots Only + Boarding + SAR Water Distress Pings!)
   const [mpConnected, setMpConnected] = useState(false);
+  const [selfId, setSelfId] = useState<string | null>(null);
   const [onlineCount, setOnlineCount] = useState(1);
   const [trafficContacts, setTrafficContacts] = useState<TrafficContact[]>([]);
+  const [distressPings, setDistressPings] = useState<WaterDistressPing[]>([]);
+  const [boardedHostId, setBoardedHostId] = useState<string | null>(null);
   const mpClientRef = useRef<MultiplayerClient | null>(null);
+  const boardedContact = boardedHostId
+    ? trafficContacts.find((c) => c.id === boardedHostId && !c.crashed) ?? null
+    : null;
 
   // Crash Snapshot
   const [crashSnapshot, setCrashSnapshot] = useState<FlightState | null>(null);
@@ -101,34 +130,48 @@ export default function App() {
         apTargetHeadingDeg: runway.headingDeg,
         apTargetAltFt: 8000,
         apTargetSpeedKt: aircraft.cruiseSpeedKt,
+        baroSettingHpa: 1013,
+        baroStd: false,
+        pressMode: 'AUTO',
+        packsOn: true,
+        outflowValvePct: 45,
+        reliefValveOverride: false,
+        lights: createDefaultAircraftLights(false),
       },
       tcas: { highestLevel: 'CLEAR', advisoryText: 'TCAS CLEAR', targets: [], closestTarget: null },
       gpws: { code: 'NONE', text: '', speech: '', severity: 'NONE' },
-      ils: {
-        active: false,
-        airportIcao: airport.icao,
-        runwayId: runway.id,
-        ilsFreq: runway.ilsFreq,
-        courseDeg: runway.headingDeg,
-        dmeNm: 0,
-        locDots: 0,
-        gsDots: 0,
-        crossTrackM: 0,
-        targetGsAltFt: airport.elevationFt,
-        locCaptured: false,
-        gsCaptured: false,
-        markerBeacon: null,
-      },
+      ils: evaluateIlsAndMarkers(
+        initState.lat,
+        initState.lon,
+        initState.altFt,
+        initState.headingDeg,
+        true,
+        airport,
+        runway,
+        aircraft,
+        false,
+        false,
+        0,
+      ),
       lnav: null,
       solar: computeSolarEnvironment(Date.now(), airport.lat, airport.lon, 0),
+      conflict: evaluateConflictZoneThreat(initState.lat, initState.lon, initState.altFt, true, aircraft, false),
+      cockpitLookOffset: { yawDeg: 0, pitchDeg: 0 },
       trail: [{ lat: initState.lat, lon: initState.lon, altFt: initState.altFt }],
       mouseDeflection: { x: 0, y: 0 },
       hoveredControlLabel: null,
       customGlbActive: false,
+      impactBanner: null,
+      structureStatuses: [],
     };
   });
 
   const canvasRef = useRef<FlightCanvasHandle | null>(null);
+  const lastWeatherCoordRef = useRef<{ lat: number; lon: number; timeMs: number }>({
+    lat: airport.lat,
+    lon: airport.lon,
+    timeMs: 0,
+  });
 
   // Sync game state machine to document.body.dataset.state
   useEffect(() => {
@@ -139,12 +182,31 @@ export default function App() {
   useEffect(() => {
     const client = new MultiplayerClient(
       (snap) => {
+        setSelfId(snap.selfId);
         setMpConnected(snap.connected);
         setOnlineCount(snap.onlineCount);
         setTrafficContacts(snap.contacts);
+        setDistressPings(snap.distressPings);
+        setBoardedHostId(snap.boardedHostId);
       },
       (msg) => {
         setAtcLog((prev) => [msg, ...prev].slice(0, 30));
+      },
+      (collisionEv, ownId) => {
+        canvasRef.current?.handleServerCollision(collisionEv, ownId);
+      },
+      (rescueRes, ownId) => {
+        canvasRef.current?.handleRescueResult(rescueRes, ownId);
+      },
+      (remoteSites) => {
+        setPersistedWreckage((prev) => {
+          const byId = new Map<string, PersistedWreckageSite>();
+          for (const s of prev) byId.set(s.id, s);
+          for (const s of remoteSites) byId.set(s.id, s);
+          const merged = capWreckageSites(Array.from(byId.values()));
+          savePersistedWreckageSites(merged);
+          return merged;
+        });
       },
     );
     mpClientRef.current = client;
@@ -155,14 +217,44 @@ export default function App() {
     };
   }, []);
 
-  // Fetch Online Real-Time Weather whenever airport changes
-  const fetchLiveWeather = useCallback(async (icao: string, lat: number, lon: number) => {
+  const handleChangeUnitSystem = useCallback((next: UnitSystem) => {
+    setUnitSystem(next);
+    try {
+      window.localStorage.setItem('aeroglobal_unit_system', next);
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, []);
+
+  const handleToggleUnitSystem = useCallback(() => {
+    setUnitSystem((prev) => {
+      const next: UnitSystem = prev === 'standard' ? 'metric' : 'standard';
+      try {
+        window.localStorage.setItem('aeroglobal_unit_system', next);
+      } catch {
+        // Ignore storage quota errors
+      }
+      return next;
+    });
+  }, []);
+
+  const handleSaveWreckageSite = useCallback((site: PersistedWreckageSite) => {
+    setPersistedWreckage((prev) => appendPersistedWreckageSite(prev, site));
+    mpClientRef.current?.sendWreckageSite(site);
+  }, []);
+
+  // Fetch Online Real-Time Weather for airport OR current live global GPS position
+  const fetchLiveWeather = useCallback(async (icao: string, lat: number, lon: number, syncGroundQnh = false) => {
     setWeatherLoading(true);
     try {
       const res = await fetch(`/api/weather?icao=${encodeURIComponent(icao)}&lat=${lat}&lon=${lon}`);
       if (res.ok) {
         const data = (await res.json()) as WeatherState;
         setWeather(data);
+        lastWeatherCoordRef.current = { lat, lon, timeMs: Date.now() };
+        if (syncGroundQnh && data.qnhHpa) {
+          canvasRef.current?.setControlPatch({ baroSettingHpa: Math.round(data.qnhHpa) });
+        }
       }
     } catch {
       // Keep previous or fallback weather cleanly
@@ -172,66 +264,157 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    void fetchLiveWeather(airport.icao, airport.lat, airport.lon);
+    void fetchLiveWeather(airport.icao, airport.lat, airport.lon, true);
   }, [airport.icao, airport.lat, airport.lon, fetchLiveWeather]);
+
+  // Continuous Global Enroute Weather Auto-Tracking: as aircraft crosses regions (>35 NM or >90s airborne),
+  // automatically query real-time Open-Meteo global weather at live GPS lat/lon so OAT, QNH, winds & icing update realistically!
+  useEffect(() => {
+    if (phase !== 'playing' || telemetry.state.crashed) return;
+    const now = Date.now();
+    const last = lastWeatherCoordRef.current;
+    const distNm = haversineNm(last.lat, last.lon, telemetry.state.lat, telemetry.state.lon);
+    const elapsedMs = now - last.timeMs;
+    if ((distNm >= 35 && elapsedMs >= 15000) || (!telemetry.state.onGround && elapsedMs >= 90000)) {
+      lastWeatherCoordRef.current = { lat: telemetry.state.lat, lon: telemetry.state.lon, timeMs: now };
+      void fetchLiveWeather('ENRT', telemetry.state.lat, telemetry.state.lon, false);
+    }
+  }, [
+    phase,
+    telemetry.state.crashed,
+    telemetry.state.onGround,
+    telemetry.state.lat,
+    telemetry.state.lon,
+    fetchLiveWeather,
+  ]);
 
   // Handlers
   const handleSelectAirport = useCallback(
-    (icao: string, specificRunwayId?: string) => {
-      const nextAp = getAirportByIcao(icao);
-      const nextRwy =
-        (specificRunwayId && nextAp.runways.find((r) => r.id === specificRunwayId)) ||
-        nextAp.runways[0];
+    (icao: string, specificRunwayId?: string, dynamicAirport?: AirportSpec, modeOverride?: SpawnMode) => {
+      if (dynamicAirport) {
+        registerDynamicAirport(dynamicAirport);
+      }
+      const nextAp = dynamicAirport ?? getAirportByIcao(icao);
+      const nextRwy = specificRunwayId
+        ? resolveRunwayEnd(nextAp, specificRunwayId)
+        : nextAp.runways[0];
+      const targetMode = modeOverride ?? spawnMode;
+      if (modeOverride) setSpawnMode(modeOverride);
       setAirportIcao(nextAp.icao);
       setRunwayId(nextRwy.id);
-      canvasRef.current?.respawn(nextAp, nextRwy, aircraft);
+      if (targetMode === 'satellite') {
+        setCameraMode('satellite');
+      } else if (targetMode === 'gate') {
+        setCameraMode('cockpit');
+      }
+      canvasRef.current?.respawn(nextAp, nextRwy, aircraft, targetMode);
+      mpClientRef.current?.sendRespawn();
     },
-    [aircraft],
+    [aircraft, spawnMode],
   );
 
   const handleSelectRunway = useCallback(
     (nextRwyId: string) => {
-      const nextRwy = airport.runways.find((r) => r.id === nextRwyId) ?? airport.runways[0];
+      const nextRwy = resolveRunwayEnd(airport, nextRwyId);
       setRunwayId(nextRwy.id);
-      canvasRef.current?.respawn(airport, nextRwy, aircraft);
+      canvasRef.current?.respawn(airport, nextRwy, aircraft, spawnMode);
+      mpClientRef.current?.sendRespawn();
     },
-    [airport, aircraft],
+    [airport, aircraft, spawnMode],
   );
 
   const handleSelectAircraft = useCallback(
     (nextId: AircraftId) => {
-      const nextAc = getAircraftById(nextId);
+      const nextVariantId = getDefaultVariantId(nextId);
+      const nextAc = resolveAircraftWithVariant(nextId, nextVariantId);
       setAircraftId(nextId);
-      canvasRef.current?.respawn(airport, runway, nextAc);
+      setVariantId(nextVariantId);
+      if (!hasAircraftFlightEngineer(nextAc)) {
+        setCameraMode((prev) => (prev === 'engineer' ? 'cockpit' : prev));
+      }
+      canvasRef.current?.respawn(airport, runway, nextAc, spawnMode);
+      mpClientRef.current?.sendRespawn();
     },
-    [airport, runway],
+    [airport, runway, spawnMode],
+  );
+
+  const handleSelectVariant = useCallback(
+    (nextVariantId: string) => {
+      const nextAc = resolveAircraftWithVariant(aircraftId, nextVariantId);
+      setVariantId(nextAc.variantId);
+      if (!hasAircraftFlightEngineer(nextAc)) {
+        setCameraMode((prev) => (prev === 'engineer' ? 'cockpit' : prev));
+      }
+      canvasRef.current?.respawn(airport, runway, nextAc, spawnMode);
+      mpClientRef.current?.sendRespawn();
+    },
+    [aircraftId, airport, runway, spawnMode],
+  );
+
+  const handleSelectSpawnMode = useCallback(
+    (nextMode: SpawnMode) => {
+      setSpawnMode(nextMode);
+      canvasRef.current?.respawn(airport, runway, aircraft, nextMode);
+      mpClientRef.current?.sendRespawn();
+    },
+    [airport, runway, aircraft],
   );
 
   const handleStartFlight = useCallback(() => {
     setCrashSnapshot(null);
+    if (spawnMode === 'satellite') {
+      setCameraMode('satellite');
+    } else if (spawnMode === 'gate') {
+      setCameraMode('cockpit');
+    }
+    canvasRef.current?.respawn(airport, runway, aircraft, spawnMode);
+    mpClientRef.current?.sendRespawn();
     setPhase('playing');
     document.body.dataset.state = 'playing';
-  }, []);
+  }, [airport, runway, aircraft, spawnMode]);
 
-  const handleRespawn = useCallback(() => {
-    setCrashSnapshot(null);
-    canvasRef.current?.respawn(airport, runway, aircraft);
-    setPhase('playing');
-  }, [airport, runway, aircraft]);
+  const handleRespawn = useCallback(
+    (modeOverride?: SpawnMode) => {
+      const targetMode = modeOverride ?? spawnMode;
+      if (modeOverride) setSpawnMode(modeOverride);
+      setCrashSnapshot(null);
+      if (targetMode === 'satellite') setCameraMode('satellite');
+      else if (targetMode === 'gate') setCameraMode('cockpit');
+      canvasRef.current?.respawn(airport, runway, aircraft, targetMode);
+      mpClientRef.current?.sendRespawn();
+      setPhase('playing');
+    },
+    [airport, runway, aircraft, spawnMode],
+  );
 
   const handleCrashed = useCallback((finalState: FlightState) => {
     setCrashSnapshot(finalState);
-    // Brief 0.65s dramatic beat to witness the aircraft shatter before showing debrief modal
+    const isBuildingCollapse = /collapsed|shattered & collapsed/i.test(finalState.crashReason || '');
     window.setTimeout(() => {
       setPhase('gameover');
-    }, 650);
+    }, isBuildingCollapse ? 2200 : 700);
   }, []);
 
   const handleCycleCamera = useCallback(() => {
+    const order: CameraMode[] = hasAircraftFlightEngineer(aircraft) && !boardedHostId
+      ? ['cockpit', 'engineer', 'window', 'chase', 'wing', 'tower', 'satellite']
+      : ['cockpit', 'window', 'chase', 'wing', 'tower', 'satellite'];
     setCameraMode((prev) => {
-      const idx = CAMERA_ORDER.indexOf(prev);
-      return CAMERA_ORDER[(idx + 1) % CAMERA_ORDER.length];
+      const idx = order.indexOf(prev);
+      return order[(idx + 1) % order.length];
     });
+  }, [aircraft, boardedHostId]);
+
+  const handleBoardPilot = useCallback((hostId: string) => {
+    mpClientRef.current?.boardPilot(hostId);
+    setBoardedHostId(hostId);
+    setCameraMode('window');
+  }, []);
+
+  const handleLeaveBoardedPilot = useCallback(() => {
+    mpClientRef.current?.leaveBoardedPilot();
+    setBoardedHostId(null);
+    setCameraMode('cockpit');
   }, []);
 
   const handleCycleTimeScale = useCallback(() => {
@@ -309,10 +492,18 @@ export default function App() {
         headingDeg: Math.round(state.headingDeg),
         pitchDeg: Math.round(state.pitchDeg),
         rollDeg: Math.round(state.rollDeg),
+        qx: Number(state.qx.toFixed(4)),
+        qy: Number(state.qy.toFixed(4)),
+        qz: Number(state.qz.toFixed(4)),
+        qw: Number(state.qw.toFixed(4)),
         speedKt: Math.round(state.tasKt),
         vsFpm: Math.round(state.vsFpm),
         gearDown: controls.gearDown,
+        flaps: controls.flaps,
+        throttle: Number(state.effectiveThrottle.toFixed(2)),
+        mach: Number(state.mach.toFixed(2)),
         crashed: state.crashed,
+        hullIntegrityPct: Math.round(state.hullIntegrityPct),
       });
     },
     [callsign, aircraft.id, airport.icao],
@@ -348,9 +539,22 @@ export default function App() {
         timeScale={timeScale}
         graphicsQuality={graphicsQuality}
         timeOffsetHours={timeOffsetHours}
+        unitSystem={unitSystem}
+        persistedWreckage={persistedWreckage}
         trafficContacts={trafficContacts}
+        boardedHostId={boardedHostId}
+        selfId={selfId}
+        distressPings={distressPings}
         onTelemetry={setTelemetry}
         onCrashed={handleCrashed}
+        onSaveWreckageSite={handleSaveWreckageSite}
+        onWaterDitch={(ditch) =>
+          mpClientRef.current?.sendWaterDitch({
+            callsign: callsign || 'PILOT',
+            aircraftId: aircraft.id,
+            ...ditch,
+          })
+        }
         onCameraModeCycle={handleCycleCamera}
         onToggleMouseControl={() => setMouseControlEnabled((v) => !v)}
         onCycleTimeScale={handleCycleTimeScale}
@@ -358,6 +562,9 @@ export default function App() {
         onMuteToggle={handleMuteToggle}
         onHudCollapseToggle={() => setHudCollapsed((c) => !c)}
         onSendMultiplayerState={handleSendMultiplayerState}
+        onReportOnlineCollision={(targetId, fatal) =>
+          mpClientRef.current?.sendCollisionReport(targetId, fatal)
+        }
         onWaypointAdvance={(newIndex) =>
           setFlightPlan((prev) => (prev ? { ...prev, activeWaypointIndex: newIndex } : prev))
         }
@@ -371,10 +578,14 @@ export default function App() {
           selectedAirport={airport}
           selectedRunway={runway}
           selectedAircraft={aircraft}
+          selectedVariantId={variantId}
+          spawnMode={spawnMode}
           onlineCount={onlineCount}
-          onSelectAirport={(icao) => handleSelectAirport(icao)}
+          onSelectAirport={(icao, dynamicAp) => handleSelectAirport(icao, undefined, dynamicAp)}
           onSelectRunway={handleSelectRunway}
           onSelectAircraft={handleSelectAircraft}
+          onSelectVariant={handleSelectVariant}
+          onSelectSpawnMode={handleSelectSpawnMode}
           onStartFlight={handleStartFlight}
         />
       )}
@@ -384,6 +595,7 @@ export default function App() {
         <>
           <FlightHud
             callsign={callsign || 'PILOT'}
+            selfId={selfId}
             airport={airport}
             runway={runway}
             aircraft={aircraft}
@@ -398,21 +610,29 @@ export default function App() {
             lnavEnabled={lnavEnabled}
             timeScale={timeScale}
             graphicsQuality={graphicsQuality}
+            unitSystem={unitSystem}
             activeDrawer={activeDrawer}
+            boardedContact={boardedContact}
+            distressPings={distressPings}
             telemetry={telemetry}
             onToggleDrawer={setActiveDrawer}
             onCycleCamera={handleCycleCamera}
+            onSelectCamera={setCameraMode}
+            onLeaveBoardedPilot={handleLeaveBoardedPilot}
+            onRescuePilot={(targetPilotId) => mpClientRef.current?.sendRescuePilot(targetPilotId)}
             onToggleMute={handleMuteToggle}
             onTogglePause={handlePauseToggle}
             onToggleHudCollapse={() => setHudCollapsed((c) => !c)}
             onToggleMouseControl={() => setMouseControlEnabled((v) => !v)}
             onToggleTouchJoystick={() => setTouchJoystickEnabled((v) => !v)}
             onToggleLnav={() => setLnavEnabled((v) => !v)}
+            onToggleUnitSystem={handleToggleUnitSystem}
             onCycleTimeScale={handleCycleTimeScale}
+            onResetCockpitView={() => canvasRef.current?.resetCockpitView()}
             onControlPatch={(patch) => canvasRef.current?.setControlPatch(patch)}
           />
 
-          {touchJoystickEnabled && phase === 'playing' && !telemetry.state.crashed && (
+          {touchJoystickEnabled && phase === 'playing' && !telemetry.state.crashed && !telemetry.state.waterDitched && (
             <TouchJoystick
               throttle={
                 telemetry.controls.autothrottle
@@ -438,15 +658,26 @@ export default function App() {
             trail={telemetry.trail}
             flightPlan={flightPlan}
             trafficContacts={trafficContacts}
+            distressPings={distressPings}
+            persistedWreckage={persistedWreckage}
+            unitSystem={unitSystem}
             onClearTrail={() => canvasRef.current?.clearTrail()}
+            onSelectAirport={(icao, dynamicAp) => {
+              handleSelectAirport(icao, undefined, dynamicAp);
+              setActiveDrawer(null);
+            }}
           />
 
           <SettingsDrawer
             open={activeDrawer === 'settings'}
             onClose={() => setActiveDrawer(null)}
             aircraft={aircraft}
+            state={telemetry.state}
+            weather={weather}
             graphicsQuality={graphicsQuality}
             onChangeGraphicsQuality={setGraphicsQuality}
+            unitSystem={unitSystem}
+            onChangeUnitSystem={handleChangeUnitSystem}
             solar={telemetry.solar}
             timeOffsetHours={timeOffsetHours}
             onChangeTimeOffsetHours={setTimeOffsetHours}
@@ -471,28 +702,43 @@ export default function App() {
             onRefreshWeather={() => void fetchLiveWeather(airport.icao, airport.lat, airport.lon)}
             tcas={telemetry.tcas}
             onlineCount={onlineCount}
+            trafficContacts={trafficContacts}
+            boardedHostId={boardedHostId}
+            onBoardPilot={handleBoardPilot}
+            onLeaveBoardedPilot={handleLeaveBoardedPilot}
             aircraft={aircraft}
+            selectedVariantId={variantId}
             customGlbActive={telemetry.customGlbActive}
-            onSwitchAirportRunway={(icao, rwy) => handleSelectAirport(icao, rwy)}
+            onSwitchAirportRunway={(icao, rwy, dynamicAp, modeOverride) =>
+              handleSelectAirport(icao, rwy, dynamicAp, modeOverride)
+            }
+            onStartApproach10nm={() => {
+              setActiveDrawer(null);
+              handleRespawn('approach10nm');
+            }}
             onSwitchAircraft={handleSelectAircraft}
+            onSwitchVariant={handleSelectVariant}
             onUploadGlb={handleUploadGlb}
           />
         </>
       )}
 
-      {/* Pause & Crash Hull-Loss Modals */}
+      {/* Pause Modal & Compact Corner Crash Card (with Twin Towers / Landmark Status) */}
       <StatusModals
         phase={phase}
         finalState={crashSnapshot}
         aircraftName={aircraft.name}
         airportIcao={airport.icao}
         runwayId={runway.id}
+        structureStatuses={telemetry.structureStatuses}
         onResume={() => setPhase('playing')}
-        onRespawn={handleRespawn}
+        onRespawn={() => handleRespawn('runway')}
+        onRespawnApproach10nm={() => handleRespawn('approach10nm')}
         onBackToTitle={() => {
           setActiveDrawer(null);
           setPhase('title');
-          canvasRef.current?.respawn(airport, runway, aircraft);
+          canvasRef.current?.respawn(airport, runway, aircraft, spawnMode);
+          mpClientRef.current?.sendRespawn();
         }}
       />
     </div>

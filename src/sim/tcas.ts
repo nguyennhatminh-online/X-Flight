@@ -15,8 +15,19 @@ export interface TrafficContact {
   vsFpm: number;
   pitchDeg?: number;
   rollDeg?: number;
+  qx?: number;
+  qy?: number;
+  qz?: number;
+  qw?: number;
+  hullIntegrityPct?: number;
   gearDown?: boolean;
+  flaps?: number;
+  throttle?: number;
+  mach?: number;
+  boardedHostId?: string | null;
+  passengersCount?: number;
   crashed?: boolean;
+  crashReason?: string | null;
 }
 
 export interface TcasTargetInfo {

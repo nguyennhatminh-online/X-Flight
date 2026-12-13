@@ -28,13 +28,20 @@ const BASE_INPUT: FlightControlsInput = {
   apTargetSpeedKt: 250,
 };
 
-test('all 11 requested aircraft exist with positive gear ground height', () => {
-  const required = ['a320', 'a321', 'b737', 'concorde', 'b747', 'b767', 'b777', 'b787', 'a330', 'a340', 'a380'];
-  assert.equal(AIRCRAFT_FLEET.length, 11);
+test('all 20 fleet aircraft exist across prop, jet, military, and supersonic classes with valid gear height', () => {
+  const required = [
+    'c172', 'atr72', 'c130',
+    'a320', 'a321', 'a350', 'b737', 'b747', 'b767', 'b777', 'b787', 'a330', 'a340', 'a380', 'g650',
+    'f16', 'f22', 'su57', 'concorde', 'sr71',
+  ];
+  assert.equal(AIRCRAFT_FLEET.length, 20);
+  const classes = new Set(AIRCRAFT_FLEET.map((a) => a.propulsion));
+  assert.equal(classes.size, 4, 'Expected prop, jet, military, and supersonic classes');
   for (const id of required) {
     const ac = getAircraftById(id);
     assert.equal(ac.id, id);
-    assert.ok(ac.gearHeightM > 2.5, `Aircraft ${id} gearHeightM should keep fuselage above ground`);
+    assert.ok(ac.gearHeightM >= 1.2, `Aircraft ${id} gearHeightM should keep fuselage above ground`);
+    assert.ok(ac.structuralDurability >= 20 && ac.structuralDurability <= 150);
   }
 });
 

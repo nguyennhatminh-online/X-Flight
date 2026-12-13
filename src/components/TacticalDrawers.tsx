@@ -1,11 +1,26 @@
 import { useState } from 'react';
-import { Cloud, Download, RefreshCw, Send, Upload, X } from 'lucide-react';
-import { AIRCRAFT_FLEET, AircraftId, AircraftSpec } from '../data/aircraft';
-import { AIRPORTS, AirportSpec, RunwaySpec } from '../data/airports';
+import { Cloud, Download, RefreshCw, Search, Send, Upload, X } from 'lucide-react';
+import {
+  AIRCRAFT_FLEET,
+  AircraftId,
+  AircraftSpec,
+  PROPULSION_LABELS,
+  PropulsionClass,
+} from '../data/aircraft';
+import { getVariantsForAircraft } from '../data/aircraftVariants';
+import {
+  AirportSpec,
+  getAllKnownAirports,
+  getSelectableRunwayEnds,
+  registerDynamicAirport,
+  RUNWAY_SURFACE_CODES,
+  RunwaySpec,
+  searchAirportsLocal,
+} from '../data/airports';
 import { AtcMessage, AtcRequestType } from '../sim/atc';
-import { WeatherState } from '../sim/flightPhysics';
+import { SpawnMode, WeatherState } from '../sim/flightPhysics';
 import { FlightPlan } from '../sim/navigation';
-import { TcasAssessment } from '../sim/tcas';
+import { TcasAssessment, TrafficContact } from '../sim/tcas';
 import { ActiveDrawer } from './FlightHud';
 
 interface TacticalDrawersProps {
@@ -25,14 +40,26 @@ interface TacticalDrawersProps {
   weather: WeatherState;
   weatherLoading: boolean;
   onRefreshWeather: () => void;
-  // TCAS
+  // TCAS & Live Online Pilots Boarding
   tcas: TcasAssessment;
   onlineCount: number;
+  trafficContacts: TrafficContact[];
+  boardedHostId: string | null;
+  onBoardPilot: (hostId: string) => void;
+  onLeaveBoardedPilot: () => void;
   // Hangar & GLB & Render ZIP
   aircraft: AircraftSpec;
+  selectedVariantId: string;
   customGlbActive: boolean;
-  onSwitchAirportRunway: (icao: string, runwayId: string) => void;
+  onSwitchAirportRunway: (
+    icao: string,
+    runwayId: string,
+    dynamicAirport?: AirportSpec,
+    modeOverride?: SpawnMode,
+  ) => void;
+  onStartApproach10nm: () => void;
   onSwitchAircraft: (id: AircraftId) => void;
+  onSwitchVariant: (variantId: string) => void;
   onUploadGlb: (
     file: File,
     calibration: { scale: number; rotationYDeg: number; gearOffsetY: number },
@@ -65,16 +92,28 @@ export function TacticalDrawers({
   onRefreshWeather,
   tcas,
   onlineCount,
+  trafficContacts,
+  boardedHostId,
+  onBoardPilot,
+  onLeaveBoardedPilot,
   aircraft,
+  selectedVariantId,
   customGlbActive,
   onSwitchAirportRunway,
+  onStartApproach10nm,
   onSwitchAircraft,
+  onSwitchVariant,
   onUploadGlb,
 }: TacticalDrawersProps) {
   const [radioInput, setRadioInput] = useState('');
   const [flpnDep, setFlpnDep] = useState(airport.icao);
   const [flpnArr, setFlpnArr] = useState(airport.icao === 'VVNB' ? 'VVTS' : 'VVNB');
   const [flpnAlt, setFlpnAlt] = useState(34000);
+
+  // Hangar global airport search
+  const [hangarQuery, setHangarQuery] = useState('');
+  const [hangarResults, setHangarResults] = useState<AirportSpec[]>([]);
+  const [hangarSearching, setHangarSearching] = useState(false);
 
   // GLB calibration controls
   const [glbScale, setGlbScale] = useState(1.0);
@@ -84,10 +123,36 @@ export function TacticalDrawers({
 
   if (!activeDrawer || activeDrawer === 'map' || activeDrawer === 'settings') return null;
 
+  const knownAirports = getAllKnownAirports();
+  const propulsionOrder: PropulsionClass[] = ['prop', 'jet', 'military', 'supersonic'];
+
+  const runHangarSearch = async (query: string) => {
+    setHangarQuery(query);
+    const trimmed = query.trim();
+    if (!trimmed) {
+      setHangarResults([]);
+      return;
+    }
+    setHangarResults(searchAirportsLocal(trimmed, 12));
+    if (trimmed.length < 2) return;
+    setHangarSearching(true);
+    try {
+      const res = await fetch(`/api/airports?q=${encodeURIComponent(trimmed)}&limit=12`);
+      if (res.ok) {
+        const data = (await res.json()) as { airports?: AirportSpec[] };
+        if (Array.isArray(data.airports)) setHangarResults(data.airports);
+      }
+    } catch {
+      // Keep local search matches
+    } finally {
+      setHangarSearching(false);
+    }
+  };
+
   const titles: Record<Exclude<ActiveDrawer, null | 'map' | 'settings'>, string> = {
     atc: 'ATC Radio & Clearances',
     flpn: 'Flight Plan (FLPN) & Live Weather',
-    tcas: 'TCAS II & Global Traffic',
+    tcas: 'Live Online Pilots & TCAS II',
     hangar: 'Hangar, Custom .GLB & Render.com ZIP',
   };
 
@@ -207,7 +272,7 @@ export function TacticalDrawers({
                     onChange={(e) => setFlpnDep(e.target.value)}
                     className="w-full bg-[#060910] border border-slate-700 rounded-lg px-2 py-1.5 text-xs font-mono-tabular text-slate-100"
                   >
-                    {AIRPORTS.map((a) => (
+                    {knownAirports.map((a) => (
                       <option key={a.icao} value={a.icao}>
                         {a.icao} ({a.city})
                       </option>
@@ -224,7 +289,7 @@ export function TacticalDrawers({
                     onChange={(e) => setFlpnArr(e.target.value)}
                     className="w-full bg-[#060910] border border-slate-700 rounded-lg px-2 py-1.5 text-xs font-mono-tabular text-slate-100"
                   >
-                    {AIRPORTS.map((a) => (
+                    {knownAirports.map((a) => (
                       <option key={a.icao} value={a.icao}>
                         {a.icao} ({a.city})
                       </option>
@@ -333,12 +398,12 @@ export function TacticalDrawers({
           </>
         )}
 
-        {/* 3. TCAS & MULTIPLAYER TRAFFIC DRAWER */}
+        {/* 3. LIVE ONLINE PILOTS (BOARD OTHER PLANES) & TCAS II DRAWER — ZERO AI */}
         {activeDrawer === 'tcas' && (
           <>
             <div className="flex items-center justify-between px-3 py-2.5 rounded-lg bg-[#060910] border border-slate-800">
               <div>
-                <div className="text-[11px] text-slate-400">TCAS II Status</div>
+                <div className="text-[11px] text-slate-400">TCAS II · Live Online Only</div>
                 <div
                   className={`font-display font-bold text-sm ${
                     tcas.highestLevel.startsWith('RA')
@@ -352,44 +417,71 @@ export function TacticalDrawers({
                 </div>
               </div>
               <div className="text-right font-mono-tabular text-xs text-slate-300">
-                <div>{onlineCount} Online</div>
-                <div className="text-slate-400">{tcas.targets.length} in 40 NM</div>
+                <div className="text-emerald-400 font-semibold">{onlineCount} Online</div>
+                <div className="text-slate-400">{trafficContacts.length} other pilot(s)</div>
               </div>
             </div>
 
-            <div className="flex flex-col gap-1.5">
-              {tcas.targets.length === 0 ? (
-                <p className="text-xs text-slate-400">
-                  No traffic within 40 NM. AI airliners and online players appear here automatically.
+            <div className="flex flex-col gap-2">
+              <div className="text-[11px] font-semibold text-slate-300">
+                Live Multiplayer Aircraft (Board as Passenger)
+              </div>
+              {trafficContacts.length === 0 ? (
+                <p className="text-xs text-slate-400 bg-[#060910] border border-slate-800 rounded-lg p-3 leading-relaxed">
+                  No other live online pilots connected right now (AI traffic is disabled). Open another browser tab
+                  or invite a friend to fly together and board their aircraft in Window or Cockpit view.
                 </p>
               ) : (
-                tcas.targets.map((t) => (
-                  <div
-                    key={t.id}
-                    className={`flex items-center justify-between px-3 py-2 rounded-lg border text-xs font-mono-tabular ${
-                      t.level.startsWith('RA')
-                        ? 'bg-red-950/60 border-red-500 text-red-100'
-                        : t.level === 'TA'
-                          ? 'bg-amber-950/60 border-amber-500 text-amber-100'
-                          : 'bg-[#060910] border-slate-800 text-slate-200'
-                    }`}
-                  >
-                    <div>
-                      <span className="font-bold">{t.callsign}</span>{' '}
-                      <span className="text-slate-400">{t.aircraftId.toUpperCase()}</span>
-                      <div className="text-[11px] text-slate-400">
-                        {t.isMultiplayer ? 'Multiplayer Pilot' : 'AI Commercial'} · {t.level}
+                trafficContacts.map((c) => {
+                  const tcasInfo = tcas.targets.find((t) => t.id === c.id);
+                  const isBoarded = boardedHostId === c.id;
+                  return (
+                    <div
+                      key={c.id}
+                      data-testid={`online-pilot-${c.callsign}`}
+                      className={`flex items-center justify-between gap-2 px-3 py-2.5 rounded-lg border text-xs font-mono-tabular ${
+                        isBoarded
+                          ? 'bg-sky-950/80 border-sky-400 text-sky-100'
+                          : tcasInfo?.level.startsWith('RA')
+                            ? 'bg-red-950/60 border-red-500 text-red-100'
+                            : 'bg-[#060910] border-slate-800 text-slate-200'
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <span className="font-bold text-sky-300">{c.callsign}</span>
+                          <span className="text-slate-400">{c.aircraftId.toUpperCase()}</span>
+                          {(c.passengersCount ?? 0) > 0 && (
+                            <span className="text-[10px] text-emerald-300">· {c.passengersCount} pax</span>
+                          )}
+                        </div>
+                        <div className="text-[11px] text-slate-400">
+                          {Math.round(c.altFt)} ft · {Math.round(c.speedKt)} kt
+                          {tcasInfo ? ` · ${tcasInfo.distanceNm} NM` : ''}
+                        </div>
                       </div>
+                      <button
+                        type="button"
+                        data-testid={isBoarded ? 'btn-disembark-drawer' : 'btn-board-pilot'}
+                        onClick={() => {
+                          if (isBoarded) {
+                            onLeaveBoardedPilot();
+                          } else {
+                            onBoardPilot(c.id);
+                            onClose();
+                          }
+                        }}
+                        className={`px-2.5 py-1.5 rounded-md text-[11px] font-semibold shrink-0 cursor-pointer ${
+                          isBoarded
+                            ? 'bg-red-600 hover:bg-red-500 text-white'
+                            : 'bg-sky-600 hover:bg-sky-500 text-white'
+                        }`}
+                      >
+                        {isBoarded ? 'Disembark' : 'Board Plane'}
+                      </button>
                     </div>
-                    <div className="text-right">
-                      <div>{t.distanceNm} NM</div>
-                      <div className="text-[11px] text-slate-300">
-                        {t.relAltFt >= 0 ? '+' : ''}
-                        {t.relAltFt} ft
-                      </div>
-                    </div>
-                  </div>
-                ))
+                  );
+                })
               )}
             </div>
           </>
@@ -398,21 +490,59 @@ export function TacticalDrawers({
         {/* 4. HANGAR, CUSTOM .GLB & RENDER.COM ZIP DRAWER */}
         {activeDrawer === 'hangar' && (
           <>
-            {/* Quick Airport & Runway Switcher */}
+            {/* Quick Global Airport Search & Runway Switcher */}
             <div className="flex flex-col gap-2 border-b border-slate-800 pb-4">
               <label htmlFor="hangar-airport" className="text-xs font-semibold text-slate-200">
-                Relocate Airport (2026 Runways)
+                Relocate Worldwide Airport (2026 Runways)
               </label>
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={hangarQuery}
+                  onChange={(e) => void runHangarSearch(e.target.value)}
+                  placeholder="Search global ICAO / city (e.g. LOWW, Zurich, Tokyo)..."
+                  className="w-full bg-[#060910] border border-slate-700 rounded-lg pl-8 pr-2.5 py-1.5 text-xs text-slate-100 placeholder:text-slate-500"
+                />
+              </div>
+
+              {hangarQuery.trim().length > 0 && (
+                <div className="max-h-32 overflow-y-auto flex flex-col gap-1 bg-[#060910] border border-slate-800 rounded-lg p-1.5">
+                  {hangarResults.length === 0 ? (
+                    <span className="text-[11px] text-slate-400 px-2 py-1">
+                      {hangarSearching ? 'Searching global index...' : 'No global airports matched'}
+                    </span>
+                  ) : (
+                    hangarResults.map((ap) => (
+                      <button
+                        key={ap.icao}
+                        type="button"
+                        onClick={() => {
+                          registerDynamicAirport(ap);
+                          onSwitchAirportRunway(ap.icao, ap.runways[0].id, ap);
+                          setHangarQuery('');
+                          setHangarResults([]);
+                        }}
+                        className="text-left px-2 py-1 rounded hover:bg-sky-900/60 text-xs font-mono-tabular text-slate-200 cursor-pointer flex justify-between gap-2"
+                      >
+                        <span className="text-sky-400 font-bold">{ap.icao}</span>
+                        <span className="truncate text-slate-300">{ap.name} ({ap.city})</span>
+                      </button>
+                    ))
+                  )}
+                </div>
+              )}
+
               <select
                 id="hangar-airport"
                 value={airport.icao}
                 onChange={(e) => {
-                  const ap = AIRPORTS.find((a) => a.icao === e.target.value);
-                  if (ap) onSwitchAirportRunway(ap.icao, ap.runways[0].id);
+                  const ap = knownAirports.find((a) => a.icao === e.target.value);
+                  if (ap) onSwitchAirportRunway(ap.icao, ap.runways[0].id, ap);
                 }}
                 className="bg-[#060910] border border-slate-700 rounded-lg px-2.5 py-2 text-xs font-mono-tabular text-slate-100"
               >
-                {AIRPORTS.map((ap) => (
+                {knownAirports.map((ap) => (
                   <option key={ap.icao} value={ap.icao}>
                     [{ap.region}] {ap.icao} — {ap.name}
                   </option>
@@ -420,23 +550,53 @@ export function TacticalDrawers({
               </select>
 
               <select
-                aria-label="Select 2026 Runway"
+                aria-label="Select 2026 Runway End"
                 value={runway.id}
                 onChange={(e) => onSwitchAirportRunway(airport.icao, e.target.value)}
                 className="bg-[#060910] border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs font-mono-tabular text-slate-200"
               >
-                {airport.runways.map((r) => (
+                {getSelectableRunwayEnds(airport).map((r) => (
                   <option key={r.id} value={r.id}>
-                    RWY {r.id}/{r.reciprocalId} · {r.lengthM}m · HDG {r.headingDeg}°
+                    RWY {r.id} (opp {r.reciprocalId}) [{RUNWAY_SURFACE_CODES[r.surface]}] · {r.lengthM}m · HDG{' '}
+                    {String(r.headingDeg).padStart(3, '0')}°
                   </option>
                 ))}
               </select>
+
+              <div className="grid grid-cols-3 gap-1.5 pt-1">
+                <button
+                  type="button"
+                  onClick={() => onSwitchAirportRunway(airport.icao, runway.id, undefined, 'runway')}
+                  className="py-1.5 px-2 bg-slate-800 hover:bg-slate-700 border border-slate-600 rounded-lg text-[11px] font-semibold text-slate-100 cursor-pointer"
+                >
+                  RWY {runway.id}
+                </button>
+                <button
+                  type="button"
+                  data-testid="hangar-gate-cold"
+                  onClick={() => {
+                    onSwitchAirportRunway(airport.icao, runway.id, undefined, 'gate');
+                    onClose();
+                  }}
+                  className="py-1.5 px-2 bg-amber-600 hover:bg-amber-500 border border-amber-400 rounded-lg text-[11px] font-semibold text-slate-950 cursor-pointer"
+                >
+                  Gate C&amp;D
+                </button>
+                <button
+                  type="button"
+                  data-testid="hangar-approach-10nm"
+                  onClick={onStartApproach10nm}
+                  className="py-1.5 px-2 bg-violet-600 hover:bg-violet-500 border border-violet-400 rounded-lg text-[11px] font-semibold text-white cursor-pointer"
+                >
+                  10 NM App
+                </button>
+              </div>
             </div>
 
-            {/* Quick Aircraft Fleet Switcher */}
+            {/* Quick Aircraft Fleet Switcher (20 Models across Prop/Jet/Military/Supersonic) */}
             <div className="flex flex-col gap-2 border-b border-slate-800 pb-4">
               <label htmlFor="hangar-aircraft" className="text-xs font-semibold text-slate-200">
-                Switch Aircraft (11 Models)
+                Switch Aircraft ({AIRCRAFT_FLEET.length} Models · Prop / Jet / Military / Mach 3)
               </label>
               <select
                 id="hangar-aircraft"
@@ -444,12 +604,72 @@ export function TacticalDrawers({
                 onChange={(e) => onSwitchAircraft(e.target.value as AircraftId)}
                 className="bg-[#060910] border border-slate-700 rounded-lg px-2.5 py-2 text-xs font-medium text-slate-100"
               >
-                {AIRCRAFT_FLEET.map((ac) => (
-                  <option key={ac.id} value={ac.id}>
-                    {ac.name} ({ac.category})
-                  </option>
+                {propulsionOrder.map((cls) => (
+                  <optgroup key={cls} label={PROPULSION_LABELS[cls]}>
+                    {AIRCRAFT_FLEET.filter((ac) => ac.propulsion === cls).map((ac) => (
+                      <option key={ac.id} value={ac.id}>
+                        {ac.name} ({ac.category} · Hull {ac.structuralDurability})
+                      </option>
+                    ))}
+                  </optgroup>
                 ))}
               </select>
+
+              {(() => {
+                const variants = getVariantsForAircraft(aircraft.id);
+                const activeVar = variants.find((v) => v.variantId === selectedVariantId) ?? variants[0];
+                return (
+                  <div className="flex flex-col gap-1.5 pt-1">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <label htmlFor="hangar-variant" className="font-semibold text-slate-300">
+                        Variant ({variants.length} Options)
+                      </label>
+                      <span className="text-sky-300 font-mono-tabular truncate max-w-[180px]">
+                        {activeVar?.shortName}
+                      </span>
+                    </div>
+                    <select
+                      id="hangar-variant"
+                      data-testid="hangar-variant-select"
+                      value={activeVar?.variantId ?? selectedVariantId}
+                      onChange={(e) => onSwitchVariant(e.target.value)}
+                      className="bg-[#060910] border border-sky-700/70 rounded-lg px-2.5 py-1.5 text-xs font-medium text-sky-100"
+                    >
+                      {variants.map((v) => (
+                        <option key={v.variantId} value={v.variantId}>
+                          {v.label}
+                        </option>
+                      ))}
+                    </select>
+                    <div className="grid grid-cols-2 gap-1">
+                      {variants.map((v) => {
+                        const isActive = (activeVar?.variantId ?? selectedVariantId) === v.variantId;
+                        const accent = v.overrides.liveryAccent ?? aircraft.liveryAccent;
+                        const tail = v.overrides.liveryTail ?? aircraft.liveryTail;
+                        return (
+                          <button
+                            key={v.variantId}
+                            type="button"
+                            data-testid={`hangar-variant-${v.variantId}`}
+                            onClick={() => onSwitchVariant(v.variantId)}
+                            className={`text-left px-2 py-1 rounded border text-[11px] font-mono-tabular flex items-center gap-1.5 truncate cursor-pointer ${
+                              isActive
+                                ? 'bg-sky-950/90 border-sky-400 text-sky-100'
+                                : 'bg-[#060910] border-slate-800 text-slate-300 hover:border-slate-600'
+                            }`}
+                          >
+                            <span
+                              className="w-2.5 h-2.5 rounded-full shrink-0 border border-white/30"
+                              style={{ background: `linear-gradient(135deg, ${accent} 50%, ${tail} 50%)` }}
+                            />
+                            <span className="truncate">{v.shortName}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
 
             {/* Custom .GLB Loader with Exact Landing Gear Ground Calibration */}

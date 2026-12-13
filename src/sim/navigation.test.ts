@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { AIRPORTS, getAirportByIcao } from '../data/airports';
+import { AIRPORTS, getAirportByIcao, normalizeRunwaySurface, searchAirportsLocal } from '../data/airports';
 import {
   buildFlightPlan,
   haversineNm,
@@ -12,8 +12,15 @@ import {
 } from './navigation';
 import { evaluateTcas, OwnshipNavState, TrafficContact } from './tcas';
 
-test('all 12 requested global airports exist with 2026 runways across 5 regions', () => {
-  const required = ['VVNB', 'VVTS', 'VVDN', 'VVVH', 'VTBS', 'VTBD', 'RJTT', 'RJAA', 'EGLL', 'EGKK', 'KSFO', 'KLAX'];
+test('all 36 global airports exist across 8 regions including original 12 hubs with 2026 runways', () => {
+  assert.ok(AIRPORTS.length >= 36, `Expected >= 36 global airports, got ${AIRPORTS.length}`);
+  const regions = new Set(AIRPORTS.map((a) => a.region));
+  assert.equal(regions.size, 8, `Expected 8 regions, got ${Array.from(regions).join(',')}`);
+
+  const required = [
+    'VVNB', 'VVTS', 'VVDN', 'VVVH', 'VTBS', 'VTBD', 'RJTT', 'RJAA', 'EGLL', 'EGKK', 'KSFO', 'KLAX',
+    'KJFK', 'OMDB', 'WSSS', 'LFPG', 'EDDF', 'YSSY',
+  ];
   const icaos = AIRPORTS.map((a) => a.icao);
   for (const code of required) {
     assert.ok(icaos.includes(code), `Missing airport ${code}`);
@@ -23,6 +30,37 @@ test('all 12 requested global airports exist with 2026 runways across 5 regions'
   assert.equal(vtbs.runways.length, 3);
   assert.ok(vtbs.runways.some((r) => r.id === '01L'));
   assert.ok(vtbs.runways.some((r) => r.id === '02L'));
+
+  // Verify local global search finds by city & ICAO
+  const dubaiMatches = searchAirportsLocal('dubai');
+  assert.ok(dubaiMatches.some((a) => a.icao === 'OMDB'));
+
+  // Verify AIRAC 2026 runway surface types are populated and accurate
+  for (const ap of AIRPORTS) {
+    assert.ok(ap.runways.length >= 1, `${ap.icao} missing runways`);
+    for (const r of ap.runways) {
+      assert.ok(
+        ['ASPHALT', 'CONCRETE', 'ASPHALT_CONCRETE', 'GRASS', 'GRAVEL', 'WATER', 'LAKEBED'].includes(r.surface),
+        `${ap.icao} RWY ${r.id} invalid surface ${r.surface}`,
+      );
+    }
+  }
+  assert.equal(getAirportByIcao('VVNB').runways.find((r) => r.id === '11R')?.surface, 'CONCRETE');
+  assert.equal(getAirportByIcao('VVNB').runways.find((r) => r.id === '11L')?.surface, 'ASPHALT');
+  assert.equal(getAirportByIcao('VVTS').runways.find((r) => r.id === '25L')?.surface, 'CONCRETE');
+  assert.equal(getAirportByIcao('KJFK').runways.find((r) => r.id === '31L')?.surface, 'CONCRETE');
+  assert.equal(getAirportByIcao('KJFK').runways.find((r) => r.id === '04R')?.surface, 'ASPHALT');
+  assert.equal(getAirportByIcao('EGLL').runways.find((r) => r.id === '27R')?.surface, 'ASPHALT');
+  assert.equal(getAirportByIcao('VHHH').runways.find((r) => r.id === '07L')?.surface, 'ASPHALT_CONCRETE');
+
+  // Verify OurAirports / ICAO surface string normalizer
+  assert.equal(normalizeRunwaySurface('ASPH-G'), 'ASPHALT');
+  assert.equal(normalizeRunwaySurface('CONC'), 'CONCRETE');
+  assert.equal(normalizeRunwaySurface('PEM'), 'ASPHALT_CONCRETE');
+  assert.equal(normalizeRunwaySurface('ASP/CON'), 'ASPHALT_CONCRETE');
+  assert.equal(normalizeRunwaySurface('TURF'), 'GRASS');
+  assert.equal(normalizeRunwaySurface('GRVL'), 'GRAVEL');
+  assert.equal(normalizeRunwaySurface('WATER'), 'WATER');
 });
 
 test('great-circle distance and bearing VVNB -> VVTS are realistic', () => {
